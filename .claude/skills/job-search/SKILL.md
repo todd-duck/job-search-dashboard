@@ -70,9 +70,21 @@ under each row's `funnel`; the panel shows conversion by stage, source, tier, le
 ## Interview journey and rejections
 Each application keeps an ordered list of events (recruiter call, hiring manager, demo, panel, or any `Other` label) in `data/seen.json`, plus a rejection record
 (what they said, the user's read of the real cause, the fix to try). Dashboard drawer **Journey** section: *Log event* (with an optional debrief), *Record rejection*
-(sets the row to Rejected). Applied rows with no reply after 21 days show a **No response** badge. The **Why not?** panel shows drop-off by step, rejection causes,
+(sets the row to Rejected). Applied rows with no reply after 21 days show a **No response** badge (and close as Ghosted after 30). The **Why not?** panel shows drop-off by step, rejection causes,
 conversion by tier/angle/level/source/resume version, requirements postings ask for that the resume lacks, and rule-based fixes; its *Write a diagnosis* button runs one
 $1.50-capped Claude call. Code: `scripts/journey.py` (`--migrate`, `--backfill`). When the user reports a call or rejection in chat, log it with `journey.add_event` / `journey.record_rejection`.
+
+## Learning from resume edits
+`scripts/resume_learn.py`: after each prepare run the generated resume is copied to `data/resume-snapshots/<ID>.docx`. Dashboard **Learn from my edits** (also when a row
+is set to Applied, and in the daily cycle where the folder is reachable) diffs it against the file in the application folder and has one model call sort each change into
+job-specific (ignored), style, or fact. A style preference seen on 2+ resumes, and any fact change, becomes a line in Pending suggestions ("Proposed resume rule/fact");
+Accept writes `data/resume-rules.md`, which every later prepare run is told to follow (Deny is remembered in `data/state.json`). Never edits the master resume.
+
+## Add job, ghosting and never contacted
+Dashboard **Add job** (`scripts/addjob.py`): a link (read from Ashby/Greenhouse/Lever or standard job data on the page) or a pasted JD; scored with the normal rules, added as Apply
+(never dropped: failed rules show as flags), then the normal prepare run is queued with an extra ATS/keyword rule. A row an earlier run only "Dropped" can still be added by hand.
+Applied rows with no reply in 30 days close as `Rejected: Ghosted` (`journey.py --ghost`, run by the daily cycle). Rejection records carry `never_contacted`;
+the dashboard shows a checkbox on each Rejected row, a filter chip, and a Why-not line.
 
 ## Hard rules
 - Never apply, email, message, or create accounts. Finding and logging only.

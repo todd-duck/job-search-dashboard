@@ -175,6 +175,64 @@ def workday(spec, company):
     return out
 
 
+def _title_wanted(title):
+    """True when a title could be on target (any targeting.title_must_match_one term); with no terms configured, every title is."""
+    import settings
+    terms = settings.load().get("targeting", {}).get("title_must_match_one") or []
+    return not terms or any(t.lower() in title.lower() for t in terms)
+
+
+def workable(slug, company):
+    """Public Workable board. The list has no description; fetch it only for titles that could be on target."""
+    d = json.loads(get(f"https://apply.workable.com/api/v3/accounts/{slug}/jobs",
+                       data=json.dumps({"query": "", "location": [], "department": [], "worktype": [], "remote": []}).encode(),
+                       headers={"Content-Type": "application/json"}))
+    out = []
+    for j in d.get("results", []):
+        loc = j.get("location") or {}
+        where = ", ".join(filter(None, [loc.get("city"), loc.get("region"), loc.get("country")]))
+        desc = ""
+        if _title_wanted(j["title"]):
+            try:
+                desc = (get_json(f"https://apply.workable.com/api/v2/accounts/{slug}/jobs/{j['shortcode']}") or {}).get("description", "")
+            except Exception:
+                pass
+        out.append(job("workable", company, j["title"], where, f"https://apply.workable.com/{slug}/j/{j['shortcode']}/",
+                       j.get("published"), desc, remote=(j.get("workplace") == "remote" or j.get("remote")) or None))
+    return out
+
+
+def bamboohr(slug, company):
+    d = get_json(f"https://{slug}.bamboohr.com/careers/list", headers={"Accept": "application/json"})
+    out = []
+    for j in d.get("result", []):
+        loc = j.get("location") or {}
+        where = ", ".join(filter(None, [loc.get("city"), loc.get("state")]))
+        out.append(job("bamboohr", company, j.get("jobOpeningName", ""), where,
+                       f"https://{slug}.bamboohr.com/careers/{j['id']}", None,
+                       remote=(j.get("locationType") == "1") or None))
+    return out
+
+
+def gem(slug, company):
+    out = []
+    for j in get_json(f"https://api.gem.com/job_board/v0/{slug}/job_posts/"):
+        out.append(job("gem", company, j["title"], (j.get("location") or {}).get("name", ""), j["absolute_url"],
+                       j.get("first_published_at"), j.get("content_plain") or j.get("content", ""),
+                       remote=(j.get("location_type") == "remote") or None))
+    return out
+
+
+def personio(slug, company):
+    root = ET.fromstring(get(f"https://{slug}.jobs.personio.de/xml"))
+    out = []
+    for it in root.iter("position"):
+        desc = " ".join((e.findtext("name") or "") + " " + (e.findtext("value") or "") for e in it.iter("jobDescription"))
+        out.append(job("personio", company, it.findtext("name") or "", it.findtext("office") or "",
+                       f"https://{slug}.jobs.personio.de/job/{it.findtext('id')}", it.findtext("createdAt"), desc))
+    return out
+
+
 def comeet(spec, company):
     """spec = 'companyUID:token' (both are in the comeetvar / COMPANY_UID constants on the careers page)."""
     uid, token = spec.split(":")
@@ -295,7 +353,8 @@ def plan_sources(cfg):
     """Returns [(label, fn, arg)]."""
     s = cfg["sources"]
     fns = {"greenhouse": greenhouse, "lever": lever, "ashby": ashby, "smartrecruiters": smartrecruiters,
-           "workday": workday, "comeet": comeet, "teamtailor": teamtailor, "ibm": ibm}
+           "workday": workday, "comeet": comeet, "teamtailor": teamtailor, "ibm": ibm,
+           "workable": workable, "bamboohr": bamboohr, "gem": gem, "personio": personio}
     WORKDAY_TERMS[:] = cfg["targeting"]["workday_search_terms"]
     tasks = []
     for kind, boards in s["ats"].items():
@@ -311,7 +370,7 @@ def plan_sources(cfg):
 
 # ---------- filtering ----------
 
-ATS_SOURCES = {"greenhouse", "lever", "ashby", "smartrecruiters", "workday", "comeet", "teamtailor", "ibm"}  # configured target companies
+ATS_SOURCES = {"greenhouse", "lever", "ashby", "smartrecruiters", "workday", "comeet", "teamtailor", "ibm", "workable", "bamboohr", "gem", "personio"}  # configured target companies
 
 
 def words_re(terms):
@@ -754,7 +813,7 @@ def main():
               f"terr={j['territory']} | {sal} | {j['posted_at']}")
 
 
-FULL_FEEDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "comeet", "teamtailor"}  # list every open job
+FULL_FEEDS = {"greenhouse", "lever", "ashby", "smartrecruiters", "comeet", "teamtailor", "workable", "bamboohr", "gem", "personio"}  # list every open job
 
 
 def workday_removed(url):

@@ -338,6 +338,11 @@ For each posting return:
 Be literal and conservative. Output only the JSON object."""
 
 
+def angle_adjust(sc, angle):
+    """Optional per-angle score nudge from scoring.angle_adjust, e.g. {"Some Angle": -1}. Empty by default."""
+    return int((sc.get("angle_adjust") or {}).get(angle, 0))
+
+
 def configure_angles(cfg):
     """Build the angle names, the rule-based angle matcher and the judge prompt from config.json ("angles", "judge")."""
     global ANGLES, ANGLE_DEFAULT, ANGLE_RULES, JUDGE_SYSTEM, JUDGE_SCHEMA, TAM_ADJUST, POST_SALES_ADJUST, DROP_ENGINEERING
@@ -645,7 +650,7 @@ def run(a):
                     waiting += j in todo  # model unavailable (or beyond the batch): carry over, retried next cycle
                     continue
             leg = legit.assess(j, cands, seen_all)
-            pts = j["prescore"]["points"] + r["adjust"] + leg["adjust"]
+            pts = j["prescore"]["points"] + r["adjust"] + leg["adjust"] + angle_adjust(sc, r["angle"])
             if r["drop"]:
                 dropped.append({"key": j.get("key"), "url": j["url"], "company": j["company"], "title": j["title"], "reason": r["drop"]}); continue
             if j["strong_hits"]:
@@ -676,6 +681,9 @@ def run(a):
             print(json.dumps({"logged": [{k: s[k] for k in ("company", "title", "score", "tier", "angle", "why", "gaps")} for s in logged],
                               "dropped": [(d["company"], d["title"][:40], d["reason"]) for d in dropped]}, indent=1))
 
+        if not a.dry_run:
+            sh(["scripts/journey.py", "--ghost"], "ghost")  # Applied rows with no reply in 30 days -> Rejected: Ghosted
+            sh(["scripts/resume_learn.py", "--scan"], "resume_learn")  # hand edits to prepared resumes -> proposed rules (skips folders this job can't reach)
         progress.update("report")
         # 8. report
         n_a = sum(s["tier"] == "A" for s in logged)

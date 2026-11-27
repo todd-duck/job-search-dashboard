@@ -36,6 +36,8 @@ import settings  # noqa: E402
 import intros as intr  # noqa: E402
 import statuses
 import journey  # noqa: E402
+import addjob  # noqa: E402
+import resume_learn  # noqa: E402
 import store  # noqa: E402
 
 HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
@@ -60,6 +62,15 @@ def detail_fields(block):
 
 
 CYCLE_LINE_RE = re.compile(r"^Job search (?:cycle FAILED at )?(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})(:?)")
+
+
+def path_warnings():
+    """Folders the prepare runs depend on that no longer exist (e.g. a backup tool or the OS moved them): shown next to the run status."""
+    out = []
+    for path, label in ((settings.apps_dir(), "Applications folder"), (settings.resume_master(), "Resume master")):
+        if path and not os.path.exists(path):
+            out.append(f"{label} not found: {path}")
+    return out
 
 
 def load_run_status():
@@ -212,7 +223,7 @@ def load_jobs():
             if _d:
                 out[-1]["intros"] = {**_d, "drafts": intr.drafts(_d, applied=out[-1]["status_group"] in ("Applied", "Interviewing"))}
     sugg = [{"line": l, "text": (SUGG_RE.match(l) or [None, None, l])[2], **classify_suggestion(l)} for l in lj.parse_jobs(lj.read_jobs())[2]]
-    return {"angles": [a["name"] for a in (settings.load().get("angles") or {}).get("list", [])], "run_status": load_run_status(), "progress": load_progress(), "jobs": out, "suggestions": sugg, "config": cfg, "status_choices": lj.STATUS_CHOICES, "status_meta": statuses.meta(), "apply_runs": _load_runs(), "intro_runs": _load_intro_runs(), "saved_run": _load_saved_run(),
+    return {"resume_learning": resume_learn.outcomes(), "path_warnings": path_warnings(), "angles": [a["name"] for a in (settings.load().get("angles") or {}).get("list", [])], "run_status": load_run_status(), "progress": load_progress(), "jobs": out, "suggestions": sugg, "config": cfg, "status_choices": lj.STATUS_CHOICES, "status_meta": statuses.meta(), "apply_runs": _load_runs(), "intro_runs": _load_intro_runs(), "saved_run": _load_saved_run(),
             "why_not": {**journey.analysis(out, seen), "ai": _load_why_ai()}, "journey_options": journey.OPTIONS,
             "funnel_stats": compute_funnel_stats(out), "funnel_options": {"stages": lj.FUNNEL_STAGES, "outcomes": lj.FUNNEL_OUTCOMES,
                                                                        "sources": lj.FUNNEL_SOURCES, "levels": lj.FUNNEL_LEVELS}}
@@ -233,6 +244,9 @@ def classify_suggestion(line):
         words = '" or "'.join(m.group(1).split("/"))
         return {"kind": "rule", "key": m.group(1),
                 "default_text": f'Treat "{words}" in a posting as a reason to skip it (why: repeated Pass reason on {m.group(2)}).'}
+    m = re.match(r"Proposed resume (rule|fact) \(([^)]+)\): (.+?)(?: \(you made this edit| Accept if)", body)
+    if m:
+        return {"kind": "resume", "key": m.group(2), "default_text": m.group(3).strip()}
     m = re.match(r"Source (\S+) failed", body)
     if m:
         return {"kind": "source", "key": m.group(1), "default_text": ""}
@@ -264,6 +278,15 @@ def resolve_suggestion(line, action, text=""):
     if not _suggestion_present(line):  # check first: a stale click must not write anything
         raise ValueError("That suggestion is already gone; refresh the page.")
     info = classify_suggestion(line)
+    if info["kind"] == "resume":
+        if action == "accept":
+            resume_learn.accept_rule(info["key"], text or info["default_text"])
+        elif action == "deny":
+            resume_learn.decline(info["key"])
+        else:
+            raise ValueError("unknown action")
+        _drop_suggestion_line(line)
+        return {"message": "Saved. Every future prepared resume will follow it." if action == "accept" else "Dismissed; it won't be proposed again."}
     cpath = os.path.join(lj.ROOT, "config.json")
     spath = os.path.join(lj.ROOT, "data", "state.json")
     ipath = os.path.join(lj.ROOT, "search-instructions.md")
@@ -497,10 +520,27 @@ def _letter_clause(jid):
             "Save it as <Name>-CoverLetter-2026-<Company>-<Role>.docx, matching the resume file's naming, and export a PDF. ")
 
 
+SUMMARY_RULE = ("Rewrite the first two sentences of the Professional Summary for this posting: sentence one names the posting's level, its domain "
+                "(for example Kubernetes/FinOps, observability/AIOps, AI infrastructure) and whether the role is pre-sales or post-sales; sentence two gives the "
+                "most relevant proof point already on the master (a number, a customer outcome, a named result). Use only facts and numbers already on the master, "
+                "never a skill or tool the candidate hasn't claimed, and keep the rest of the summary. Put the 'Examples of solutions' items the posting asks for first. "
+                "Never change employers, titles or dates: they must match their LinkedIn profile. ")
+
+
+ATS_RULE = ("This posting was added by hand because the candidate wants the best chance of a call-back, so also optimize for ATS and recruiter keyword screens: "
+            "list the posting's must-have requirements; for each one the resume genuinely supports, use the posting's exact wording (spell out an acronym once, for example "
+            "'Kubernetes (K8s)') in the summary, the skills line or a bullet; keep plain single-column formatting with standard section headings (no tables, text boxes or images) "
+            "and two pages; and end your summary with a short table of each requirement, whether it is now on the resume, and where. A requirement the resume does not support stays off "
+            "the resume and goes in that table as a gap for the candidate. ")
+
+
 def _apply_prompt(jid):
     master = _resume_master()
     use = (f"Tailor from THIS master resume, not the one named in the linkedin-easy-apply config: {master} "
            "(it is the candidate's current version: keep its dates, Earlier Career section, wording and numbers; change only what the posting calls for). ") if master else ""
+    use += SUMMARY_RULE + resume_learn.rules_prompt()
+    if next((v for v in lj.load_seen().values() if v.get("id") == str(jid)), {}).get("source_label") == addjob.SOURCE:
+        use += ATS_RULE
     fp = os.path.join(lj.ROOT, "data", "apply-facts", f"{jid}.md")
     if os.path.exists(fp):  # extra true facts the candidate gave in chat for this row; they extend what "facts already on the resume" allows
         use += f"The candidate also supplied true facts for this role in {fp}: read it first and follow it; its facts and instructions override the resume-only rule and the A-tier-only cover-letter rule. "
@@ -560,6 +600,10 @@ def _apply_one(jid):
             state, message = ("done", message or f"Cover letter ready: {lf}") if lf else ("failed", "Finished without a cover letter file. " + message[:300])
         elif folder:
             state, message = "done", message or f"Folder ready: {folder}"
+            try:
+                resume_learn.snapshot(jid, folder)  # the "before" copy, so later hand edits can be learned from
+            except Exception:  # noqa: BLE001  never let learning break a prepare run
+                pass
         else:
             message = "Finished without recording a folder. " + message[:300]
     except subprocess.TimeoutExpired:
@@ -636,6 +680,21 @@ def start_apply(ids):
         raise ValueError("Nothing to prepare: " + ("; ".join(skipped) or "no Apply rows selected"))
     return {"message": f"Preparing {len(added)} application{'s' if len(added) != 1 else ''} in the background "
                        f"(up to ${APPLY_BUDGET_USD:.0f} each, one at a time): {', '.join(added)}." + (f" Skipped: {'; '.join(skipped)}." if skipped else "")}
+
+
+def add_job(body):
+    """The "Add job" form: score and log the pasted posting as an Apply row, then queue the normal prepare run (never submits)."""
+    letter = {"yes": True, "no": False}.get(body.get("letter"))
+    r = addjob.add_by_hand(body.get("company", ""), body.get("title", ""), body.get("jd", ""), body.get("url", ""),
+                           body.get("location", ""), body.get("salary", ""), letter)
+    note = f"#{r['id']} added as Apply ({r['score']} {r['tier']}" + (f", {r['angle']}" if r["angle"] else "") + "). "
+    try:
+        note += start_apply([r["id"]])["message"]
+    except ValueError as e:
+        note += f"Not queued: {e}"
+    if r["warnings"]:
+        note += " Flags: " + " ".join(r["warnings"])
+    return {"message": note}
 
 
 # ---------------------------------------------------------------- funnel stats
@@ -1011,7 +1070,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         # Custom header = browsers must preflight cross-site requests, which this server never approves,
         # so other websites can't change your files.
-        if not self._host_ok() or self.path not in ("/api/tidy", "/api/status", "/api/note", "/api/note-delete", "/api/followed-up", "/api/apply", "/api/suggestion", "/api/funnel", "/api/cover-letter", "/api/letter", "/api/event", "/api/event-delete", "/api/rejection", "/api/why-not-ai", "/api/intros", "/api/saved-sync", "/api/rerun", "/api/open-folder", "/api/cover", "/api/promote-title", "/api/dismiss-title", "/api/remove-source") \
+        if not self._host_ok() or self.path not in ("/api/tidy", "/api/status", "/api/note", "/api/note-delete", "/api/followed-up", "/api/apply", "/api/add-job", "/api/never-contacted", "/api/learn-scan", "/api/suggestion", "/api/funnel", "/api/cover-letter", "/api/letter", "/api/event", "/api/event-delete", "/api/rejection", "/api/why-not-ai", "/api/intros", "/api/saved-sync", "/api/rerun", "/api/open-folder", "/api/cover", "/api/promote-title", "/api/dismiss-title", "/api/remove-source") \
                 or self.headers.get("X-Dashboard") != "1":
             self._send(403, json.dumps({"error": "forbidden"}))
             return
@@ -1024,6 +1083,10 @@ class Handler(BaseHTTPRequestHandler):
                     res = {"message": lj.tidy()}
                 elif self.path == "/api/status":
                     res = lj.set_statuses(body.get("changes", []))
+                    journey.ensure_rejections([d.split(" ")[0] for d in res.get("saved", []) if lj.statuses.group(d.split(" -> ", 1)[1]) == "Rejected"])
+                    applied = [d.split(" ")[0] for d in res.get("saved", []) if lj.statuses.group(d.split(" -> ", 1)[1]) == "Applied"]
+                    if applied:  # marking Applied is the moment the resume is final: learn from any hand edits (background)
+                        threading.Thread(target=lambda ids=applied: resume_learn.scan(set(ids), force=True), daemon=True).start()
                 elif self.path == "/api/note":
                     res = {"message": lj.add_note(str(body.get("id")), body.get("text", ""))}
                 elif self.path == "/api/apply":
@@ -1058,6 +1121,14 @@ class Handler(BaseHTTPRequestHandler):
                     res = start_why_ai()
                 elif self.path == "/api/funnel":
                     res = {"message": lj.set_funnel(str(body.get("id", "")), body.get("fields", {}))}
+                elif self.path == "/api/never-contacted":
+                    res = {"message": journey.set_never_contacted(str(body.get("id", "")), bool(body.get("on")))}
+                elif self.path == "/api/add-job":
+                    res = add_job(body)
+                elif self.path == "/api/learn-scan":
+                    r = resume_learn.scan(force=True)
+                    res = {"message": (f"Checked {r['checked']} resumes: {r['edited']} edited by hand, {r['classified']} classified, {r['proposed']} new proposal(s)"
+                                       + (f"; {r['unreadable']} folder(s) not reachable" if r["unreadable"] else "") + ".")}
                 elif self.path == "/api/suggestion":
                     res = resolve_suggestion(str(body.get("line", "")), str(body.get("action", "")), str(body.get("text", "")))
                 elif self.path == "/api/note-delete":
@@ -1132,6 +1203,9 @@ def stop():
     if not os.path.exists(PIDFILE):
         print("No background dashboard recorded.")
         return
+    running = [k for k, v in _load_runs().items() if v.get("state") in ("queued", "running")]
+    if running:
+        print(f"Note: stopping interrupts application prep still running for row(s) {', '.join(sorted(running))}; re-queue them from the dashboard.")
     pid = int(open(PIDFILE).read().strip() or 0)
     try:
         os.kill(pid, signal.SIGTERM)

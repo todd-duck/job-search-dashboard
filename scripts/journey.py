@@ -42,7 +42,8 @@ CAUSES = [
 ]
 LEGACY_STAGE = {"Applied": "Applied", "Screen": "Recruiter screen", "Hiring manager": "Hiring manager", "Technical": "Panel / onsite",
                 "Panel / Exec": "Panel / onsite", "Offer": "Offer"}
-SILENT_DAYS = 21
+SILENT_DAYS = 21  # the "No response" badge
+GHOST_DAYS = 30   # auto-close as Rejected: Ghosted
 MIN_SAMPLE = 5
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -190,8 +191,9 @@ def rejection_clean(f):
             "cause": cause, "detail": _squash(f.get("detail"), 400), "fix": _squash(f.get("fix"), 300)}
 
 
-def record_rejection(jid, fields):
-    """Store the rejection, add the closing event, and set the row's status to Rejected."""
+def record_rejection(jid, fields, auto=False):
+    """Store the rejection, add the closing event, and set the row's status to Rejected.
+    `never_contacted` (no human ever replied) defaults to "the journey never got past Applied"; pass it to override."""
     r = rejection_clean(fields)
     silence = r["how"] == "Silence (no reply)"
     short = _squash(r["stated"] or ("no answer" if silence else r["cause"]), 90).rstrip(".")
@@ -206,7 +208,9 @@ def record_rejection(jid, fields):
     ev.append(event_clean({"date": r["date"], "type": "No response" if silence else "Rejected", "result": "Failed",
                            "notes": r["stated"] or r["cause"]}))
     v["events"] = _sorted(ev)
-    v["rejection"] = {**r, "step": step_before}
+    nc = fields.get("never_contacted")
+    v["rejection"] = {**r, "step": step_before, "never_contacted": (step_before == "Applied") if nc is None else bool(nc),
+                      **({"auto": True} if auto else {})}
     sync_funnel(v)
     lj.save_seen(seen)
     return f"Rejection recorded for {jid} (ended after: {step_before})."
@@ -221,9 +225,30 @@ def update_rejection(jid, fields):
     old = v["rejection"]
     r = rejection_clean({**old, **fields})
     v["rejection"] = {**old, **r}
+    if fields.get("never_contacted") is not None:
+        v["rejection"]["never_contacted"] = bool(fields["never_contacted"])
     v["rejection"].pop("backfilled", None)
     lj.save_seen(seen)
     return f"Rejection details updated for {jid}."
+
+
+def auto_ghost(days=GHOST_DAYS, dry_run=False):
+    """Close Applied rows nobody has answered in `days` days as Rejected: Ghosted (cause 'No response (silence)', never contacted).
+    Only rows whose journey never got past Applied; a row with any logged conversation is left alone. Reversible from the dashboard."""
+    seen = lj.load_seen()
+    due = []
+    for v in seen.values():
+        if not v.get("id"):
+            continue
+        d = silent_days(v, lj_group(v.get("status", "")), days)
+        if d is not None:
+            due.append((v["id"], v.get("company", ""), v.get("title", ""), d))
+    if dry_run:
+        return due
+    for jid, _, _, d in due:
+        record_rejection(jid, {"cause": "No response (silence)", "how": "Silence (no reply)", "stated": "Ghosted",
+                               "detail": f"Auto-closed: no reply {d} days after applying.", "never_contacted": True}, auto=True)
+    return due
 
 
 def resume_of(v):
@@ -244,20 +269,26 @@ def last_activity(v):
     return max([d for d in dates if d], default="")
 
 
-def silent_days(v, group):
-    """Days of silence on an Applied row that never got past the application (None if it isn't in that state)."""
+def silent_days(v, group, days=SILENT_DAYS):
+    """Days of silence on an Applied row that never got past the application (None if it isn't in that state or under `days`)."""
     if group != "Applied" or furthest(events_of(v)) > 0 or v.get("rejection"):
         return None
     last = last_activity(v)
     if not last:
         return None
     d = (date.today() - date.fromisoformat(last)).days
-    return d if d >= SILENT_DAYS else None
+    return d if d >= days else None
+
+
+def nc_of(rej):
+    """Never contacted: the saved flag, else (older records) whether the journey never got past Applied."""
+    return bool(rej["never_contacted"]) if "never_contacted" in rej else rej.get("step", "Applied") == "Applied"
 
 
 def row_info(v, group):
     """What the dashboard needs per row."""
-    return {"events": events_of(v), "events_synth": "events" not in v, "rejection": v.get("rejection"),
+    rej = v.get("rejection")
+    return {"events": events_of(v), "events_synth": "events" not in v, "rejection": {**rej, "never_contacted": nc_of(rej)} if rej else None,
             "resume": resume_of(v), "silent": silent_days(v, group)}
 
 
@@ -334,7 +365,9 @@ def facts(rows, seen):
                     "level": (v.get("funnel") or {}).get("level_fit", ""), "source": (r.get("funnel") or {}).get("source", ""),
                     "resume": resume_of(v) or "Not recorded", "reached": max(fi, 0), "outcome": outcome, "cause": (rej or {}).get("cause", ""),
                     "stated": (rej or {}).get("stated", ""), "detail": (rej or {}).get("detail", ""), "fix": (rej or {}).get("fix", ""),
-                    "gaps": r.get("gaps", ""), "silent_days": sd, "events": len(ev)})
+                    "gaps": r.get("gaps", ""), "silent_days": sd, "events": len(ev),
+                    "has_rejection": bool(rej), "ghosted": bool(rej) and rej.get("cause") == "No response (silence)",
+                    "never_contacted": bool(rej) and nc_of(rej)})
     return out
 
 
@@ -384,6 +417,10 @@ def analysis(rows, seen):
            "gaps": gaps, "outcomes": {k: sum(f["outcome"] == k for f in fs) for k in ("Waiting", "In process", "Rejected", "Silent", "Offer")},
            "rejections": [{k: f[k] for k in ("id", "company", "role", "cause", "stated", "detail", "fix")} | {"step": BUCKETS[f["reached"]]}
                           for f in fs if f["outcome"] == "Rejected"]}
+    rj = [f for f in fs if f["has_rejection"]]
+    out["no_contact"] = {"rejected": len(rj), "never_contacted": sum(f["never_contacted"] for f in rj),
+                         "ghosted": sum(f["ghosted"] for f in rj),
+                         "rejected_no_contact": sum(f["never_contacted"] and not f["ghosted"] for f in rj)}
     out["insights"] = insights(fs, out, pct)
     return out
 
@@ -451,28 +488,53 @@ def _guess_cause(text):
     return "Unknown / generic"
 
 
+def _backfill_one(v):
+    """Build a rejection record from a row's 'Rejected: <reason>' status text. True if one was built."""
+    if not v.get("id") or v.get("rejection"):
+        return False
+    h = v.get("history") or []
+    if not h or lj_group(h[-1][1]) != "Rejected":
+        return False
+    text = h[-1][1].split(":", 1)[1].strip() if ":" in h[-1][1] else ""
+    cause = _guess_cause(text)
+    silence = cause == "No response (silence)"
+    ev = list(events_of(v))
+    step = BUCKETS[max(furthest(ev), 0)]
+    ev.append({"date": h[-1][0], "type": "No response" if silence else "Rejected", "result": "Failed", **({"notes": text[:400]} if text else {})})
+    v["events"] = _sorted(ev)
+    v["rejection"] = {"date": h[-1][0], "how": "Silence (no reply)" if silence else "Email", "stated": text[:600], "cause": cause, "detail": "", "fix": "",
+                      "step": step, "never_contacted": step == "Applied", "backfilled": True}
+    sync_funnel(v)
+    return True
+
+
+def ensure_rejections(ids):
+    """Rows just moved to Rejected from the status pulldown get a rejection record (flag defaults from the journey)."""
+    seen = lj.load_seen()
+    n = sum(_backfill_one(v) for v in seen.values() if v.get("id") in set(map(str, ids)))
+    lj.save_seen(seen)
+    return n
+
+
+def set_never_contacted(jid, on):
+    """The checkbox on a Rejected row: no human ever replied or spoke with you."""
+    seen = lj.load_seen()
+    v = _record(seen, jid)
+    if lj_group(v.get("status", "") if not v.get("history") else v["history"][-1][1]) != "Rejected" and not v.get("rejection"):
+        raise ValueError("Only rejected rows have this flag.")
+    _backfill_one(v)
+    if not v.get("rejection"):
+        raise ValueError("No rejection recorded for this job yet.")
+    v["rejection"]["never_contacted"] = bool(on)
+    lj.save_seen(seen)
+    return f"{jid}: {'never contacted' if on else 'a human did reply or speak with you'}."
+
+
 def backfill_rejections():
     """Rows already marked 'Rejected: <reason>' before this feature get a rejection record built from that text, flagged
     'backfilled' so you can correct the cause. Re-running skips rows that already have one."""
     seen = lj.load_seen()
-    n = 0
-    for v in seen.values():
-        if not v.get("id") or v.get("rejection"):
-            continue
-        h = v.get("history") or []
-        if not h or lj_group(h[-1][1]) != "Rejected":
-            continue
-        text = h[-1][1].split(":", 1)[1].strip() if ":" in h[-1][1] else ""
-        cause = _guess_cause(text)
-        silence = cause == "No response (silence)"
-        ev = list(events_of(v))
-        step = BUCKETS[max(furthest(ev), 0)]
-        ev.append({"date": h[-1][0], "type": "No response" if silence else "Rejected", "result": "Failed", **({"notes": text[:400]} if text else {})})
-        v["events"] = _sorted(ev)
-        v["rejection"] = {"date": h[-1][0], "how": "Silence (no reply)" if silence else "Email", "stated": text[:600], "cause": cause, "detail": "", "fix": "",
-                          "step": step, "backfilled": True}
-        sync_funnel(v)
-        n += 1
+    n = sum(_backfill_one(v) for v in seen.values())
     lj.save_seen(seen)
     return f"Built rejection records for {n} rows already marked Rejected (cause guessed from the reason text; correct any that are wrong)."
 
@@ -499,8 +561,13 @@ def main():
     g.add_argument("--migrate", action="store_true")
     g.add_argument("--analysis", action="store_true")
     g.add_argument("--backfill", action="store_true", help="build rejection records for rows already marked Rejected")
+    g.add_argument("--ghost", action="store_true", help=f"close Applied rows with no reply in {GHOST_DAYS} days as Rejected: Ghosted")
+    ap.add_argument("--dry-run", action="store_true", help="with --ghost: only list what would close")
     a = ap.parse_args()
-    if a.migrate:
+    if a.ghost:
+        rows = auto_ghost(dry_run=a.dry_run)
+        print(("Would close" if a.dry_run else "Closed") + f" {len(rows)} as Ghosted" + "".join(f"\n  #{i} {c} - {t} ({d}d)" for i, c, t, d in rows))
+    elif a.migrate:
         print(migrate())
     elif a.backfill:
         print(backfill_rejections())

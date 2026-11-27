@@ -82,7 +82,11 @@
       "workday": {},
       "comeet": {},
       "teamtailor": {},
-      "ibm": {}
+      "ibm": {},
+      "workable": {},
+      "bamboohr": {},
+      "gem": {},
+      "personio": {}
     },
     "aggregators": {
       "remoteok": true,
@@ -352,6 +356,8 @@
     "domain_hit_max": 3,
     "salary_top_at_or_above_bonus": 1,
     "mostly_post_sales_or_support": -2,
+    "angle_adjust": {},
+    "_angle_note": "Optional score nudge per angle name, e.g. {\"Some Angle\": -1}. Empty by default.",
     "a_tier": 8,
     "b_tier": 4,
     "max_new_rows_per_run": 25,

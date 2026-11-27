@@ -10,12 +10,13 @@ Made by ToddC ([@todd-duck](https://github.com/todd-duck)).
 
 | | |
 |---|---|
-| **Daily scan** | Pulls open roles from company job boards (Greenhouse, Lever, Ashby, Workday and more) and remote job feeds, then applies your hard rules: titles, location, pay floor, excluded companies, posting age. |
+| **Daily scan** | Pulls open roles from company job boards (Greenhouse, Lever, Ashby, Workable, BambooHR, Gem, Personio, Workday and more) and remote job feeds, then applies your hard rules: titles, location, pay floor, excluded companies, posting age. |
 | **Scoring** | Rules give each job a score. Claude reads the survivors in batches and judges the rest (real hands-on requirement? people manager? pay and location stated?). Results are cached, so nothing is paid for twice. |
 | **Dashboard** | A single local web page: filters, saved views, one-click **Apply / Pass** with reasons, keyboard shortcuts, a status light, a progress bar for runs. |
 | **Application prep** | **Prepare application** writes a resume tailored to the posting, a PDF, an optional cover letter (a per-job checkbox), and keeps a copy of the job description in the folder in case the posting disappears. It never invents experience and never submits anything. |
 | **Interview journey** | Log recruiter calls, hiring manager rounds, demos and panels, with debriefs. Record rejections with the real cause. **Why not?** shows where applications die and what to fix. |
-| **Learns from you** | Pass reasons turn into suggested rules you accept or deny. Nothing changes without your approval. |
+| **Add job** | Found a posting yourself? **Add job** takes a link (it reads Ashby, Greenhouse, Lever and most pages with standard job data) or a pasted description, scores it with your rules, adds it as Apply and prepares a tailored, keyword-matched resume. |
+| **Learns from you** | Pass reasons turn into suggested rules you accept or deny. **Learn from my edits** compares each tailored resume with the copy you finally used and proposes reusable rules (needs the same edit on 2+ resumes) and fact corrections. Nothing changes without your approval. |
 | **Optional skills** | Warm-intro finder (who do you know at the company), and a LinkedIn Easy Apply helper that always stops for your approval. |
 
 ## Before you start
@@ -90,7 +91,8 @@ A normal day:
 2. **Triage.** New jobs arrive as `New` rows with a tier: **A** (strong), **B** (good), **C** (marginal). Click **Apply** to move one to your apply list, or **Pass** to dismiss it with a reason. Passing is how it learns what you do not want.
 3. **Prepare.** On a row you moved to Apply, tick **cover letter** if you want one, then click **Prepare application**. Claude works in the background and writes the files to `<your applications folder>/<company>-<role>/`: the tailored resume, a PDF, the job description (`JD.md`), and the letter if requested. Read them. You send the application yourself.
 4. **Track.** Set the status to *Applied*. After each recruiter call or interview, open the row's drawer and use **Log event**. If you get a rejection, use **Record rejection** and note what you think the real reason was.
-5. **Learn.** Open **Why not?** to see where applications stop, which requirements postings keep asking for that your resume lacks, and optionally one AI-written diagnosis.
+5. **Close the loop.** Applications with no reply after 30 days are closed automatically as `Rejected: Ghosted`. Rejected rows carry a **never contacted** checkbox (and a filter chip) so you can see how many closed without any human reply.
+6. **Learn.** Open **Why not?** to see where applications stop, which requirements postings keep asking for that your resume lacks, and optionally one AI-written diagnosis.
 
 Statuses: `New`, `Apply`, `Applied`, `Interviewing`, `Saved`, `Pass`, `Rejected`, `Closed`, and `Covered` (a company that takes one application for all its roles).
 
@@ -106,6 +108,8 @@ Statuses: `New`, `Apply`, `Applied`, `Interviewing`, `Saved`, `Pass`, `Rejected`
 | Follow-ups that are due | `python3 scripts/log_jobs.py --followups` |
 | What is configured / missing | `python3 scripts/setup.py --status` |
 | Check your machine | `python3 scripts/setup.py --doctor` |
+
+> Restarting the dashboard stops any application prep that is running. Wait for the prep to finish before you `--stop`.
 
 In Claude Code, `/job-search` also runs a cycle on request, reviews suggested rules and prepares applications.
 
@@ -157,6 +161,8 @@ sources (company boards, feeds, web discovery)
 | `jobs.md` | The review queue as a readable table. |
 | `data/` | Cache, history, logs, job-description copies, backups. |
 | `.claude/skills/` | The `job-search`, `job-search-setup` and `warm-intro` skills. |
+| `scripts/addjob.py` | The Add job form: reads a posting from its link, scores it, adds it as Apply. |
+| `scripts/resume_learn.py` | Learns reusable rules from your hand edits to tailored resumes (snapshots in `data/resume-snapshots/`, approved rules in `data/resume-rules.md`). |
 | `scripts/statuses.py` | The one definition of statuses, archive rules and follow-up timing. |
 | `tests/` | Self-tests that use fixed fixtures, never your settings. |
 

@@ -28,7 +28,11 @@
       "workday": {},
       "comeet": {},
       "teamtailor": {},
-      "ibm": {}
+      "ibm": {},
+      "workable": {},
+      "bamboohr": {},
+      "gem": {},
+      "personio": {}
     },
     "aggregators": {
       "remoteok": true,

@@ -169,6 +169,8 @@
     <span id="toast"></span>
     <button id="dueBtn" hidden title="Show only jobs due for a follow-up"></button>
     <button id="introAll" hidden title="Search your LinkedIn (read-only) for likely hiring managers and shared connections at every Apply/Applied company that hasn't been searched. Sends nothing."></button>
+    <button id="learnBtn" title="Compare each prepared resume with the file in its folder. If you edited one, the changes are sorted into job-specific, style and fact, and reusable ones are proposed as rules below. Nothing changes until you Accept.">Learn from my edits</button>
+    <button id="addJobBtn" title="Paste a role and its job description: it is scored with the usual rules, added as an Apply row, and a tailored resume (plus cover letter if chosen) is prepared in a new folder. Never submits anything.">Add job</button>
     <button id="applyAll" class="primary" hidden title="Tailor a resume for every Apply row that has no folder yet, plus a cover letter for each row whose box is checked. Never submits anything."></button>
     <button id="saveall" class="primary" hidden title="Save every changed status">Save all</button>
     <details class="menu" id="moreMenu"><summary>More ▾</summary><div class="menupanel">
@@ -199,6 +201,7 @@
     <div class="row"><label class="lbl">Section</label><span id="f-section" class="row"></span></div>
     <div class="row"><label class="lbl">Status</label><span id="f-status" class="row"></span>
       <button id="f-due" class="chip" style="margin-left:12px">Follow-up due</button>
+      <button id="f-nc" class="chip" title="Rejected (or ghosted) without any human reply or conversation. Searches the archive too: clear the Section filter if you don't see them.">Never contacted</button>
       <button id="f-new" class="chip">New since last visit</button><button id="markSeen" class="linkbtn" title="Treat everything currently listed as seen">Mark all seen</button></div>
     <div class="row">
       <label class="lbl">Tier</label><span id="f-tier" class="row"></span>
@@ -212,6 +215,22 @@
       (or Enter in the reason box). Saving writes jobs.md and tidies it.</div>
   </section>
   <section class="sugg" id="funnelpanel" hidden></section>
+  <dialog id="addDlg" style="width:min(720px,94vw);border:1px solid var(--line,#ccc);border-radius:10px;padding:16px">
+    <form method="dialog" id="addForm" style="display:grid;gap:8px">
+      <b>Add a job by hand</b>
+      <span class="since">Scored with the same rules as the daily search, added as Apply, then a tailored resume is prepared (about 5 to 10 minutes, in the background). Nothing is submitted.</span>
+      <label>Company (optional if you give a link)<input id="addCompany" maxlength="80" style="width:100%"></label>
+      <label>Role (optional if you give a link)<input id="addTitle" maxlength="120" style="width:100%"></label>
+      <label>Link to the posting (I will try to read it)<input id="addUrl" type="url" placeholder="https://" style="width:100%"></label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <label style="flex:1">Location (optional)<input id="addLoc" maxlength="120" style="width:100%"></label>
+        <label style="flex:1">Salary (optional)<input id="addSal" maxlength="80" style="width:100%"></label>
+        <label>Cover letter<select id="addLetter"><option value="auto">Auto (A-tier only)</option><option value="yes">Yes</option><option value="no">No</option></select></label>
+      </div>
+      <label>Job description (paste it if the link cannot be read, or leave blank to try the link)<textarea id="addJd" rows="12" style="width:100%"></textarea></label>
+      <div class="dactions"><button class="primary" id="addGo" type="submit">Add and prepare</button><button type="button" id="addCancel">Cancel</button><span class="since" id="addMsg"></span></div>
+    </form>
+  </dialog>
   <section class="sugg" id="whypanel" hidden></section>
   <section class="sugg tune" id="tunepanel" hidden></section>
   <div class="tablewrap">
@@ -261,7 +280,7 @@ function updateSaveAll() {
   $("saveall").hidden = !n; $("saveall").textContent = `Save all (${n})`;
 }
 let jf = null;  // open journey form: {id, kind: "event" | "reject", index}
-let state = { inc: "", exc: "", mode: "all", section: ["Active"], status: [], tier: [], angle: [], due: false, newOnly: false, multi: false, views: [], tune: false, sort: ["", 1] };
+let state = { inc: "", exc: "", mode: "all", section: ["Active"], status: [], tier: [], angle: [], due: false, nc: false, newOnly: false, multi: false, views: [], tune: false, sort: ["", 1] };
 
 try { Object.assign(state, JSON.parse(localStorage.getItem(STORE) || "{}")); } catch (e) {}
 const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) {} };
@@ -282,6 +301,7 @@ function terms(q) {
 }
 const val = (j, f) => f === "notes" ? (j.notes || []).map((n) => n.text).join(" \u2022 ") : j[f];
 const hay = (j, field) => (field ? [val(j, field)] : SEARCH_FIELDS.map((f) => val(j, f))).join(" \u2022 ").toLowerCase();
+const isNoContact = (j) => !!(j.status_group === "Rejected" && j.journey && j.journey.rejection && j.journey.rejection.never_contacted);
 const isDue = (j) => !!(j.followup && j.followup.due);
 const hit = (j, t) => hay(j, t.field).includes(t.text);
 
@@ -312,6 +332,7 @@ function filtered() {
     if (state.tier.length && !state.tier.includes(j.tier)) return false;
     if (state.angle.length && !state.angle.includes(j.angle)) return false;
     if (state.due && !isDue(j)) return false;
+    if (state.nc && !isNoContact(j)) return false;
     if (state.newOnly && !isNew(j)) return false;
     if (state.multi && !isMulti(j)) return false;
     if (inc.length && !(state.mode === "all" ? inc.every((t) => hit(j, t)) : inc.some((t) => hit(j, t)))) return false;
@@ -378,7 +399,13 @@ function renderRunStatus() {
   $("runLight").title = st.last_run ? (st.ok ? "Last job search succeeded" : "Last job search failed: " + (st.error || "")) : "No job search run recorded";
   $("whyBtn").hidden = !(st.last_run && !st.ok);
   if ($("whyBtn").hidden) $("diag").hidden = true;
-  $("runInfo").textContent = `Last run: ${fmt(st.last_run)} · Last successful run: ${fmt(st.last_success)}`;
+  const pw = DATA.path_warnings || [];
+  $("runInfo").textContent = `Last run: ${fmt(st.last_run)} · Last successful run: ${fmt(st.last_success)}` + (pw.length ? ` · ⚠ ${pw.join("; ")}. Prepare runs will fail until this is fixed.` : "");
+  const rl = DATA.resume_learning;
+  if (rl && rl.tracked) {
+    const rate = (c, n) => n ? `${c}/${n}` : "none yet";
+    $("runInfo").textContent += ` · Resume edits: ${rl.edited} of ${rl.tracked} edited by hand, ${rl.rules} rule(s) learned; conversations: edited ${rate(rl.contact_edited, rl.applied_edited)} vs unedited ${rate(rl.contact_unedited, rl.applied_unedited)} applied`;
+  }
 }
 
 async function showDiag() {
@@ -464,6 +491,8 @@ function render() {
   const nDue = DATA.jobs.filter(isDue).length;
   $("dueBtn").hidden = !nDue; $("dueBtn").textContent = `Follow-ups due (${nDue})`;
   $("f-due").className = "chip" + (state.due ? " on" : "");
+  const nNc = DATA.jobs.filter(isNoContact).length;
+  $("f-nc").className = "chip" + (state.nc ? " on" : ""); $("f-nc").textContent = `Never contacted (${nNc})`;
   $("sugg").hidden = !DATA.suggestions.length;
   $("sugg-list").innerHTML = DATA.suggestions.map((s, i) => `<div class="sg"><div class="txt">${esc(s.text)}</div><div class="btns">
       ${s.kind === "other" ? "" : `<button class="primary sgacc" data-i="${i}">Accept</button>`}
@@ -562,7 +591,7 @@ function journeyBlock(j) {
       <span><button class="evedit" data-id="${esc(j.id)}" data-i="${i}" title="Edit or add a debrief">Edit</button> <button class="evdel" data-id="${esc(j.id)}" data-i="${i}" title="Remove this event">×</button></span>
       ${e.asked ? `<div class="sub"><b>They asked:</b> ${esc(e.asked)}</div>` : ""}${e.went_well ? `<div class="sub"><b>Went well:</b> ${esc(e.went_well)}</div>` : ""}${e.stumbled ? `<div class="sub"><b>Stumbled:</b> ${esc(e.stumbled)}</div>` : ""}${e.resume ? `<div class="sub"><b>Resume sent:</b> ${esc(e.resume)}</div>` : ""}</div>`).join("");
   const rej = jr.rejection;
-  const rejBlock = rej ? `<div class="jrej"><b>Rejected</b> after: ${esc(rej.step || "?")} · told by: ${esc(rej.how)} · ${esc(rej.date)}${rej.backfilled ? ` <span class="badge soon" title="Built from the old status text; correct the cause if it is wrong">cause guessed</span>` : ""}
+  const rejBlock = rej ? `<div class="jrej"><b>Rejected</b> after: ${esc(rej.step || "?")} · told by: ${esc(rej.how)} · ${esc(rej.date)}${rej.backfilled ? ` <span class="badge soon" title="Built from the old status text; correct the cause if it is wrong">cause guessed</span>` : ""}${rej.auto ? ` <span class="badge soon" title="Closed automatically after 30 days with no reply. If they did answer, log the event and change the status.">auto-ghosted</span>` : ""}${rej.never_contacted ? ` <span class="badge soon" title="No human ever replied or spoke with you">never contacted</span>` : ""}
       <div><b>They said:</b> ${esc(rej.stated || "—")}</div><div><b>Your read:</b> ${esc(rej.cause)}${rej.detail ? " — " + esc(rej.detail) : ""}</div>${rej.fix ? `<div><b>Fix to try:</b> ${esc(rej.fix)}</div>` : ""}
       <button class="rejedit" data-id="${esc(j.id)}">Edit</button></div>` : "";
   const open = jf && jf.id === j.id ? jf : null;
@@ -585,6 +614,7 @@ function journeyBlock(j) {
       <label>What they said (their words)<textarea data-jf="stated">${esc(r.stated || "")}</textarea></label>
       <label>Detail: what you think actually happened, or what the recruiter told you when you asked<textarea data-jf="detail">${esc(r.detail || "")}</textarea></label>
       <label>One fix to try next time<input data-jf="fix" value="${esc(r.fix || "")}" style="width:100%"></label>
+      <label style="display:block"><input type="checkbox" data-jf="never_contacted" ${(rej ? r.never_contacted : (jr.silent != null || ev.every((e) => ["Applied", "No response", "Rejected"].includes(e.type)))) ? "checked" : ""}> Never contacted: rejected (or ghosted) without any human reply or conversation</label>
       <div class="dactions"><button class="primary rejsave" data-id="${esc(j.id)}" data-update="${rej ? 1 : 0}">Save</button><button class="evcancel">Cancel</button></div></div>`;
   }
   const rejected = j.status_group === "Rejected";
@@ -602,6 +632,7 @@ function renderWhy() {
   const seg = (s) => `<h3 style="font-size:13px;margin:10px 0 2px">${esc(s.title)}</h3><table class="ftbl"><tr><th></th><th>n</th><th>first conversation</th><th>hiring mgr</th></tr>
       ${s.rows.map((r) => `<tr class="${r.small ? "small" : ""}"><td>${esc(r.name)}${r.small ? " (small sample)" : ""}</td><td>${r.n}</td><td>${pct(r.screen, r.n)}</td><td>${pct(r.hm, r.n)}</td></tr>`).join("")}</table>`;
   el.innerHTML = `<h2>Why not? <span class="since">(${w.n} applications with a journey; rejections: ${oc.Rejected}, no reply: ${oc.Silent}, in process: ${oc["In process"]}, waiting: ${oc.Waiting}${oc.Offer ? ", offers: " + oc.Offer : ""})</span></h2>
+    ${w.no_contact && w.no_contact.rejected ? `<div style="margin:6px 0"><b>Never contacted: ${w.no_contact.never_contacted} of ${w.no_contact.rejected} closed applications (${pct(w.no_contact.never_contacted, w.no_contact.rejected)})</b><div class="since">${w.no_contact.ghosted} ghosted (no reply) · ${w.no_contact.rejected_no_contact} rejected with no conversation first</div></div>` : ""}
     <h3 style="font-size:13px;margin:6px 0 2px">What to do about it</h3>
     ${w.insights.map((i) => `<div style="margin:6px 0"><b>${esc(i.title)}</b><div class="since">${esc(i.detail)}</div><div>→ ${esc(i.action)}</div></div>`).join("")}
     <h3 style="font-size:13px;margin:10px 0 2px">How far applications get</h3>
@@ -656,6 +687,10 @@ function badges(j) {
   if (f && f.due) b += `<span class="badge due" title="${esc(f.status)} for ${f.days} days">Follow up · ${f.days}d</span> `;
   else if (f) b += `<span class="badge soon">follow-up in ${f.after - f.days}d</span> `;
   if (j.journey && j.journey.silent != null) b += `<span class="badge due" title="No reply since you applied. Record it as a rejection (no response) from the row's Journey section.">No response · ${j.journey.silent}d</span> `;
+  if (j.status_group === "Rejected") {
+    const nc = !!(j.journey && j.journey.rejection && j.journey.rejection.never_contacted);
+    b += `<label class="clbl" title="Check when no human ever replied or spoke with you (an automated or generic rejection, or silence). Feeds the Never contacted count in Why not?"><input type="checkbox" class="ncchk" data-id="${esc(j.id)}" ${nc ? "checked" : ""}> never contacted</label> `;
+  }
   if (j.status_group === "Apply") {
     const run = (DATA.apply_runs || {})[j.id] || {};
     const lbl = `<label class="clbl" title="Also write a cover letter when preparing this application (A-tier rows start checked)"><input type="checkbox" class="clchk" data-id="${esc(j.id)}" ${j.cover_letter ? "checked" : ""}> cover letter</label>`;
@@ -771,7 +806,7 @@ document.addEventListener("click", (ev) => {
   } else if (t.classList && (t.classList.contains("evsave") || t.classList.contains("rejsave"))) {
     ev_(ev);
     const id = t.dataset.id, f = {};
-    document.querySelectorAll("[data-jf]").forEach((e) => { f[e.dataset.jf] = e.value; });
+    document.querySelectorAll("[data-jf]").forEach((e) => { f[e.dataset.jf] = e.type === "checkbox" ? e.checked : e.value; });
     const wasEvent = t.classList.contains("evsave"), idx = jf && jf.index;
     jf = null;
     if (wasEvent) post("/api/event", { id, event: f, index: idx == null ? undefined : idx });
@@ -788,7 +823,10 @@ document.addEventListener("click", (ev) => {
     ev.stopPropagation();
     const s = DATA.suggestions[+t.dataset.i], accept = t.classList.contains("sgacc");
     let text = "";
-    if (accept && (s.kind === "rule" || s.kind === "exclude")) {
+    if (accept && s.kind === "resume") {
+      text = prompt("This is added to your resume rules and followed on every future tailored resume. Edit it if you like:", s.default_text);
+      if (text === null) return;
+    } else if (accept && (s.kind === "rule" || s.kind === "exclude")) {
       text = prompt("This text is added to your Learned preferences" + (s.kind === "exclude" ? " (and the company is added to excluded companies)" : "") + ". Edit it if you like:", s.default_text);
       if (text === null) return;
     } else if (accept && s.kind === "source" && !confirm(`Remove ${s.key} from config.json? It stops being scanned.`)) return;
@@ -850,7 +888,7 @@ $("inc").oninput = (e) => { state.inc = e.target.value; save(); render(); };
 $("exc").oninput = (e) => { state.exc = e.target.value; save(); render(); };
 $("mode").onchange = (e) => { state.mode = e.target.value; save(); render(); };
 $("clear").onclick = () => {
-  Object.assign(state, { inc: "", exc: "", mode: "all", section: ["Active"], status: [], tier: [], angle: [], due: false, newOnly: false, multi: false });
+  Object.assign(state, { inc: "", exc: "", mode: "all", section: ["Active"], status: [], tier: [], angle: [], due: false, nc: false, newOnly: false, multi: false });
   $("inc").value = ""; $("exc").value = ""; $("mode").value = "all"; save(); render();
 };
 $("refresh").onclick = () => {
@@ -858,6 +896,7 @@ $("refresh").onclick = () => {
   edits = {}; load();
 };
 $("f-due").onclick = () => { state.due = !state.due; save(); render(); };
+$("f-nc").onclick = () => { state.nc = !state.nc; if (state.nc) state.section = []; save(); render(); };
 $("dueBtn").onclick = () => { state.due = true; state.section = ["Active"]; save(); render(); };
 $("saveall").onclick = () => saveStatuses(DATA.jobs.filter(dirty).map((j) => j.id));
 window.addEventListener("beforeunload", (e) => { if (DATA.jobs.some(dirty)) { e.preventDefault(); e.returnValue = ""; } });
@@ -869,6 +908,27 @@ $("savedSync").onclick = async () => {
 $("introAll").onclick = () => startIntros(DATA.jobs.filter((j) => ["Apply", "Applied"].includes(j.status_group) && !j.intros && !(["queued", "running"].includes(((DATA.intro_runs || {})[j.id] || {}).state))).map((j) => j.id));
 $("whyNotBtn").onclick = () => { state.why = !state.why; save(); render(); };
 $("funnelBtn").onclick = () => { state.funnel = !state.funnel; save(); render(); };
+$("learnBtn").onclick = async () => {
+  const b = $("learnBtn"); b.disabled = true; toast("Comparing your resumes with what was generated… up to a minute.");
+  await post("/api/learn-scan", {}); b.disabled = false;
+};
+$("addJobBtn").onclick = () => { $("addMsg").textContent = ""; $("addDlg").showModal(); $("addCompany").focus(); };
+$("addCancel").onclick = () => $("addDlg").close();
+$("addForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const go = $("addGo");
+  go.disabled = true; $("addMsg").textContent = "Scoring and adding… this takes up to a minute.";
+  try {
+    const r = await fetch("/api/add-job", { method: "POST", headers: { "X-Dashboard": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ company: $("addCompany").value, title: $("addTitle").value, url: $("addUrl").value, location: $("addLoc").value,
+                             salary: $("addSal").value, letter: $("addLetter").value, jd: $("addJd").value }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.statusText);
+    DATA = d; render(); toast(d.message);
+    $("addForm").reset(); $("addDlg").close();
+  } catch (err) { $("addMsg").textContent = err.message; }
+  go.disabled = false;
+};
 $("applyAll").onclick = () => startApply(DATA.jobs.filter((j) => j.status_group === "Apply" && !j.prepared && !["queued", "running"].includes(((DATA.apply_runs || {})[j.id] || {}).state)).map((j) => j.id));
 // ---------------------------------------------------------------- quick triage, undo
 const PASS_REASONS = ["too post-sales", "wrong domain", "salary too low", "location", "too junior", "company not a fit", "closed or stale"];
@@ -923,10 +983,11 @@ document.addEventListener("click", async (ev) => {
 }, true);  // capture phase: runs before the row's own click handler, so a click here doesn't also toggle the drawer
 
 document.addEventListener("click", (ev) => {  // cover-letter checkbox and "Write cover letter": handle here so the row doesn't also open
-  const t = ev.target.closest(".clchk, .letterbtn, .clbl");
+  const t = ev.target.closest(".clchk, .ncchk, .letterbtn, .clbl");
   if (!t) return;
   ev.stopPropagation();
   if (t.classList.contains("clchk")) post("/api/cover-letter", { id: t.dataset.id, on: t.checked });
+  else if (t.classList.contains("ncchk")) post("/api/never-contacted", { id: t.dataset.id, on: t.checked });
   else if (t.classList.contains("letterbtn")) {
     ev.preventDefault();
     if (confirm("Write a cover letter for this application now? Claude drafts it into the existing folder (up to $4 of model usage). It never submits anything.")) post("/api/letter", { ids: [t.dataset.id] });
@@ -958,7 +1019,7 @@ $("dNext").onclick = () => moveFocus(1);
 
 // ---------------------------------------------------------------- saved views
 const VIEW_KEYS = ["inc", "exc", "mode", "section", "status", "tier", "angle", "due", "newOnly", "multi", "sort"];
-const VIEW_DEFAULT = { inc: "", exc: "", mode: "all", section: ["Active"], status: [], tier: [], angle: [], due: false, newOnly: false, multi: false, sort: ["", 1] };
+const VIEW_DEFAULT = { inc: "", exc: "", mode: "all", section: ["Active"], status: [], tier: [], angle: [], due: false, nc: false, newOnly: false, multi: false, sort: ["", 1] };
 const PRESETS = [
   { name: "New A-tier", f: { status: ["New"], tier: ["A"] } },
   { name: "Since last visit", f: { newOnly: true } },

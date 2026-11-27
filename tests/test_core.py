@@ -320,6 +320,136 @@ class Learn(unittest.TestCase):
         self.assertNotIn("BigCo", out3)                                    # already-excluded companies are not re-suggested
 
 
+class TestAddByHand(unittest.TestCase):
+    """The dashboard's Add job form: validation, duplicate refusal, Apply status and the cover-letter default (all files patched to a temp dir)."""
+
+    def setUp(self):
+        import log_jobs as lj
+        from unittest import mock
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.seen, self.jobs = os.path.join(self.d, "seen.json"), os.path.join(self.d, "jobs.md")
+        json.dump({}, open(self.seen, "w"))
+        open(self.jobs, "w").write(lj.TEMPLATE)
+        for name, val in (("SEEN", self.seen), ("JOBS", self.jobs), ("JD_DIR", os.path.join(self.d, "jd"))):
+            p = mock.patch.object(lj, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        import addjob
+        p = mock.patch.object(addjob.settings, "load", return_value=fixture_config())
+        p.start()
+        self.addCleanup(p.stop)
+
+    JD = "Senior Solutions Engineer, remote in the United States. Kubernetes, Terraform, observability, FinOps. " * 4
+
+    def test_rejects_short_jd_and_bad_link(self):
+        import addjob
+        with self.assertRaises(ValueError):
+            addjob.add_by_hand("Acme", "Solutions Engineer", "too short")
+        with self.assertRaises(ValueError):
+            addjob.add_by_hand("Acme", "Solutions Engineer", self.JD, url="javascript:alert(1)")
+
+    def test_adds_apply_row_saves_jd_and_refuses_duplicates(self):
+        import addjob, log_jobs as lj
+        from unittest import mock
+        with mock.patch.object(addjob.fj, "prior_applications", return_value=[]):
+            r = addjob.add_by_hand("Acme", "Senior Solutions Engineer", self.JD, location="Remote (US)", letter=True, judge=False)
+            seen = lj.load_seen()
+            v = next(iter(seen.values()))
+            self.assertEqual((v["id"], v["cover_letter"], v["source_label"]), (r["id"], True, "manual-add"))
+            self.assertEqual([x["Status"] for x in lj.table_rows(lj.read_jobs()) if x["ID"] == r["id"]], ["Apply"])  # statuses live in jobs.md
+            self.assertTrue(os.path.exists(os.path.join(lj.JD_DIR, f"{r['id']}.md")))
+            with self.assertRaises(ValueError):
+                addjob.add_by_hand("Acme", "Senior Solutions Engineer", self.JD, judge=False)
+    def test_link_only_reads_posting_and_overrides_a_dropped_record(self):
+        import addjob, log_jobs as lj
+        from unittest import mock
+        url = "https://jobs.ashbyhq.com/acme/abc"
+        json.dump({url: {"key": "acme|x", "status": "Dropped: C-tier", "company": "Acme", "title": "X"}}, open(self.seen, "w"))
+        post = {"company": "Acme", "title": "Senior Solutions Engineer", "location": "Remote", "salary": "", "jd": self.JD}
+        with mock.patch.object(addjob.fj, "prior_applications", return_value=[]), mock.patch.object(addjob, "read_posting", return_value=post):
+            r = addjob.add_by_hand("", "", "", url=url, judge=False)
+        self.assertEqual(lj.load_seen()[url]["id"], r["id"])
+        with mock.patch.object(addjob, "read_posting", return_value=None):
+            with self.assertRaisesRegex(ValueError, "Paste the job description"):
+                addjob.add_by_hand("A", "B", "", url="https://example.com/job/1")
+        with self.assertRaisesRegex(ValueError, "link"):
+            addjob.add_by_hand("A", "B", "")
+
+
+class TestResumeLearn(unittest.TestCase):
+    """Learning from hand edits: snapshot, diff, repeat threshold, fact proposals, accept/decline, prompt text (all paths in a temp dir)."""
+
+    def setUp(self):
+        import log_jobs as lj, resume_learn as rl, zipfile
+        from unittest import mock
+        self.rl, self.lj, self.zipfile = rl, lj, zipfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.seen, self.jobs = os.path.join(self.d, "seen.json"), os.path.join(self.d, "jobs.md")
+        open(self.jobs, "w").write(lj.TEMPLATE)
+        seen = {f"u{i}": {"id": f"{i:03d}", "company": f"Co{i}", "title": "SE", "prepared": os.path.join(self.d, f"f{i}")} for i in (1, 2)}
+        json.dump(seen, open(self.seen, "w"))
+        os.makedirs(os.path.join(self.d, "snaps"))
+        for name, val in (("SEEN", self.seen), ("JOBS", self.jobs)):
+            q = mock.patch.object(lj, name, val); q.start(); self.addCleanup(q.stop)
+        for name, val in (("STORE", os.path.join(self.d, "store.json")), ("SNAPS", os.path.join(self.d, "snaps")), ("RULES", os.path.join(self.d, "rules.md")),
+                          ("STATE", os.path.join(self.d, "state.json")), ("DATA", self.d), ("SETTLE_SECONDS", 0)):
+            q = mock.patch.object(rl, name, val); q.start(); self.addCleanup(q.stop)
+
+    def docx(self, folder, paras):
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "Resume-2026-X.docx")
+        body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paras)
+        with self.zipfile.ZipFile(path, "w") as z:
+            z.writestr("word/document.xml", f"<w:document><w:body>{body}</w:body></w:document>")
+        return path
+
+    def edit(self, i, after):
+        d = os.path.join(self.d, f"f{i}")
+        self.docx(d, ["Summary line", "Built with Python/Go and Kubernetes", "Cut costs 40%"])
+        self.assertTrue(self.rl.snapshot(f"{i:03d}", d))
+        self.assertFalse(self.rl.snapshot(f"{i:03d}", d))  # the "before" is never overwritten
+        self.docx(d, after)
+
+    def test_diff_ignores_unchanged_and_pairs_replacements(self):
+        ch = self.rl.diff_paragraphs(["a", "b", "c"], ["a", "B", "c"])
+        self.assertEqual(ch, [{"op": "replace", "before": "b", "after": "B"}])
+        self.assertEqual(self.rl.diff_paragraphs(["a"], ["a"]), [])
+
+    def test_style_needs_two_resumes_and_fact_is_proposed_at_once(self):
+        from unittest import mock
+        def fake(changes, label, keys):
+            return [{**c, "kind": "fact" if "45%" in c["after"] else "style", "key": "" if "45%" in c["after"] else "no-slash-langs",
+                     "rule": "" if "45%" in c["after"] else "Write Python, never Python/Go.", "note": "was 40%, now 45%" if "45%" in c["after"] else ""} for c in changes]
+        with mock.patch.object(self.rl, "classify", side_effect=fake):
+            self.edit(1, ["Summary line", "Built with Python and Kubernetes", "Cut costs 45%"])
+            r = self.rl.scan(force=True)
+            pend = self.lj.read_jobs().partition("## Pending suggestions")[2]
+            self.assertEqual((r["edited"], r["proposed"]), (1, 1))  # the fact only; the style edit has been seen on one resume
+            self.assertIn("resume fact (fact-001-", pend)
+            self.assertNotIn("resume rule", pend)
+            self.edit(2, ["Summary line", "Built with Python and Kubernetes", "Cut costs 40%"])
+            self.rl.scan(force=True)
+            self.rl.scan(force=True)  # re-scan adds no duplicates
+            pend = self.lj.read_jobs().partition("## Pending suggestions")[2]
+            self.assertEqual(pend.count("resume rule (no-slash-langs)"), 1)
+            self.assertEqual(pend.count("resume fact ("), 1)
+
+    def test_accept_decline_and_prompt(self):
+        import dashboard
+        line = "- [2026-11-26] Proposed resume rule (no-slash-langs): Write Python, never Python/Go. (you made this edit on 2 resumes: #001, #002). Accept to follow it on every future resume."
+        info = dashboard.classify_suggestion(line)
+        self.assertEqual((info["kind"], info["key"], info["default_text"]), ("resume", "no-slash-langs", "Write Python, never Python/Go."))
+        self.assertEqual(self.rl.rules_prompt(), "")
+        self.rl.accept_rule("no-slash-langs", info["default_text"])
+        self.assertIn("never Python/Go", self.rl.rules_prompt())
+        self.rl.decline("some-key")
+        self.assertIn("some-key", json.load(open(self.rl.STATE))["declined_resume_keys"])
+        with self.assertRaises(ValueError):
+            self.rl.accept_rule("x", "  ")
+
+
 class TestJourney(unittest.TestCase):
     """Event timeline, rejection records and the why-not analysis (seen.json patched to a temp file; jobs.md untouched)."""
 
@@ -350,6 +480,87 @@ class TestJourney(unittest.TestCase):
         self.assertEqual(lj.load_seen()["u1"]["events"][1]["type"], "Recruiter call")
         journey.delete_event("001", 2)
         self.assertEqual(len(lj.load_seen()["u1"]["events"]), 2)
+
+    def test_rejection_records_step_cause_and_can_be_corrected(self):
+        import journey, log_jobs as lj
+        from unittest import mock
+        journey.add_event("001", {"type": "Hiring manager call", "date": "2026-10-09", "result": "Passed"})
+        with mock.patch.object(lj, "set_statuses", return_value={"errors": []}) as ss:
+            with self.assertRaises(ValueError):
+                journey.record_rejection("001", {"stated": "no", "cause": "made up"})
+            journey.record_rejection("001", {"date": "2026-10-20", "stated": "A stronger match.", "cause": "Competing candidate (stronger match)", "how": "Recruiter relayed it"})
+            self.assertEqual(ss.call_args[0][0][0]["status"], "Rejected: A stronger match")
+        v = lj.load_seen()["u1"]
+        self.assertEqual(v["rejection"]["step"], "Hiring manager")
+        self.assertEqual(v["events"][-1]["type"], "Rejected")
+        self.assertEqual(v["funnel"]["outcome"], "Rejected")
+        journey.update_rejection("001", {"detail": "asked about Istio", "cause": "Missing skill or tool"})
+        r = lj.load_seen()["u1"]["rejection"]
+        self.assertEqual((r["cause"], r["detail"], r["stated"]), ("Missing skill or tool", "asked about Istio", "A stronger match."))
+
+    def test_backfill_guesses_cause_and_is_idempotent_and_silence_is_not_a_rejection(self):
+        import journey, log_jobs as lj
+        seen = lj.load_seen()
+        seen["u1"]["history"] = [["2026-10-11", "Applied"], ["2026-11-09", "Rejected: no answer"]]
+        seen["u2"] = {"id": "002", "history": [["2026-10-22", "Rejected: RTO requirement"]]}
+        lj.save_seen(seen)
+        self.assertIn("2 rows", journey.backfill_rejections())
+        self.assertIn("0 rows", journey.backfill_rejections())
+        s = lj.load_seen()
+        self.assertEqual(s["u1"]["rejection"]["cause"], "No response (silence)")
+        self.assertEqual(s["u1"]["events"][-1]["type"], "No response")
+        self.assertEqual(s["u2"]["rejection"]["cause"], "Location / territory / RTO")
+        rows = [{"id": "001", "company": "A", "role": "SE", "status_group": "Rejected", "tier": "A", "angle": "", "gaps": "", "funnel": {}},
+                {"id": "002", "company": "B", "role": "SE", "status_group": "Rejected", "tier": "A", "angle": "", "gaps": "", "funnel": {}}]
+        fs = {f["id"]: f["outcome"] for f in journey.facts(rows, s)}
+        self.assertEqual(fs, {"001": "Silent", "002": "Rejected"})
+
+    def test_silence_needs_21_days_and_no_progress(self):
+        import journey
+        old = {"funnel": {"applied_date": "2026-01-01"}}
+        self.assertGreaterEqual(journey.silent_days(old, "Applied"), 21)
+        self.assertIsNone(journey.silent_days(old, "Interviewing"))
+        self.assertIsNone(journey.silent_days({"funnel": {"applied_date": journey.date.today().isoformat()}}, "Applied"))
+        self.assertIsNone(journey.silent_days({**old, "events": [{"type": "Recruiter call", "date": "2026-01-02", "result": "Passed"}]}, "Applied"))
+
+    def test_ghost_closes_only_silent_applied_rows_and_flags_never_contacted(self):
+        import journey, log_jobs as lj
+        from datetime import date, timedelta
+        from unittest import mock
+        old, recent = (date.today() - timedelta(days=31)).isoformat(), (date.today() - timedelta(days=10)).isoformat()
+        json.dump({"u1": {"id": "001", "company": "A", "title": "SE", "status": "Applied", "funnel": {"applied_date": old, "stage": "Applied"}},
+                   "u2": {"id": "002", "company": "B", "title": "SE", "status": "Applied", "funnel": {"applied_date": recent, "stage": "Applied"}},
+                   "u3": {"id": "003", "company": "C", "title": "SE", "status": "Applied", "funnel": {"applied_date": old, "stage": "Recruiter screen"}}},
+                  open(self.seen, "w"))
+        self.assertEqual([r[0] for r in journey.auto_ghost(dry_run=True)], ["001"])  # 10 days old and a row that had a screen are left alone
+        with mock.patch.object(lj, "set_statuses", return_value={"errors": []}) as ss:
+            journey.auto_ghost()
+            self.assertEqual(ss.call_args[0][0][0], {"id": "001", "status": "Rejected: Ghosted"})
+        r = lj.load_seen()["u1"]["rejection"]
+        self.assertTrue(r["auto"] and r["never_contacted"])
+        self.assertEqual(r["cause"], "No response (silence)")
+
+    def test_never_contacted_defaults_from_the_journey_and_can_be_overridden(self):
+        import journey, log_jobs as lj
+        from unittest import mock
+        with mock.patch.object(lj, "set_statuses", return_value={"errors": []}):
+            journey.record_rejection("001", {"stated": "Not moving forward", "cause": "Unknown / generic"})
+            self.assertTrue(lj.load_seen()["u1"]["rejection"]["never_contacted"])  # only ever Applied
+            journey.update_rejection("001", {"never_contacted": False})
+            self.assertFalse(lj.load_seen()["u1"]["rejection"]["never_contacted"])
+
+    def test_checkbox_on_a_pulldown_rejection_builds_the_record_and_toggles(self):
+        import journey, log_jobs as lj
+        json.dump({"u1": {"id": "001", "company": "A", "title": "SE", "status": "Applied", "history": [["2026-10-01", "Applied"], ["2026-11-05", "Rejected: not moving forward"]],
+                          "funnel": {"applied_date": "2026-10-01", "stage": "Applied"}}}, open(self.seen, "w"))
+        self.assertEqual(journey.ensure_rejections(["001"]), 1)
+        r = journey.row_info(lj.load_seen()["u1"], "Rejected")["rejection"]
+        self.assertTrue(r["never_contacted"])  # only ever Applied
+        journey.set_never_contacted("001", False)
+        self.assertFalse(journey.row_info(lj.load_seen()["u1"], "Rejected")["rejection"]["never_contacted"])
+        json.dump({"u2": {"id": "002", "company": "B", "title": "SE", "history": [["2026-10-01", "Applied"]]}}, open(self.seen, "w"))
+        with self.assertRaises(ValueError):
+            journey.set_never_contacted("002", True)  # not a rejected row
 
     def test_rejection_records_step_cause_and_can_be_corrected(self):
         import journey, log_jobs as lj
