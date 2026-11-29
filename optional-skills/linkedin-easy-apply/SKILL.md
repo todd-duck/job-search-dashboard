@@ -15,6 +15,7 @@ Paths below are relative to this skill directory: `~/.claude/skills/linkedin-eas
 | `config.json` | Profile, search keywords, scoring rules, screening answers, years of experience, daily cap |
 | `data/EXPERIENCE_ANSWERS.md` | Free-text answer bank (resume-sourced only) |
 | `data/tracking.csv` | Every job acted on: Submitted / Skipped / External / Duplicate / Stuck |
+| `scripts/refresh_resume.sh` | Rebuild the resume PDF if the source docx changed (run in preflight) |
 | `scripts/extract_jobs.js` | Paste into `javascript_tool` to pull job cards from a results page |
 | `scripts/already_applied.sh <company>` | Exit 0 if the user already has a folder for, or a submitted application to, that company |
 | `scripts/log_application.py` | Append to tracker; `--today` = submitted count today; `--seen URL` = job already handled |
@@ -33,6 +34,7 @@ Paths below are relative to this skill directory: `~/.claude/skills/linkedin-eas
 
 ### 0. Preflight
 - Read `config.json`. Run `scripts/log_application.py --today`. Remaining = `daily_cap` − today's count. If it's 0, say so and stop (searching is still fine if the user asks).
+- Run `scripts/refresh_resume.sh`. It rebuilds the resume PDF from `profile.resume_source_docx` when the docx is newer, so the PDF you upload is never stale.
 - Load the Claude in Chrome tools in **one** ToolSearch: `tabs_context_mcp, tabs_create_mcp, tabs_close_mcp, navigate, get_page_text, find, read_page, form_input, computer, file_upload, javascript_tool`.
 - `tabs_context_mcp` (createIfEmpty), then open a fresh tab. The user is already logged in to LinkedIn in this Chrome profile. If you see a login wall, ask them to log in.
 
@@ -76,6 +78,7 @@ Show the user a ranked table (A then B): `# | Score | Tier | Company | Role | Lo
 6. On the Review page, **stop**. Show the summary block from form-filling.md and wait for yes / edit / skip.
 7. After a submit, confirm the "application was sent" message, then log it:
    `scripts/log_application.py --company … --role … --location … --score N --tier A|B --url … --resume <file> --status Submitted --notes "<NEW answers, flags>"`
+   For a `Submitted` row the script also writes the job-search funnel when `profile.job_search_dir` is set (marks the tracker row Applied; records the date, Easy Apply and the resume sent) via `journey.py --record-application`. If it prints "No tracker row matches", tell the user: the application was parked in `data/unmatched_applications.json`. Pass the real resume filename in `--resume`.
    Log skips and dead ends too (`Skipped`, `External`, `Duplicate`, `Stuck`) with a one-line reason. This stops them from coming back next run.
 8. Save every NEW answer the user approved: add it to the "Learned answers" section of `data/EXPERIENCE_ANSWERS.md`, or to `screening.learned` in config.json for short or structured answers.
 9. Report progress every 5 jobs: submitted / skipped / stuck / remaining cap.

@@ -420,5 +420,10 @@
     "_note": "Plain-English definition the scoring model uses. core_theme says what counts as a strong match.",
     "drop_engineering_roles": true,
     "_engineering_note": "true drops pure software/ML/backend engineering roles (right for customer-facing roles). Set false if engineering roles are what you want."
+  },
+  "resume_families": {
+    "_note": "Optional. Role-family resumes: instead of rewriting a resume per posting, keep a few versions (for example one per specialty) so you can compare which converts. Each is your master resume with ONE phrase swapped in the first summary sentence (the words after 'specializing in'). 'angles' maps a job's Angle label to a family. Build them with scripts/resume_families.py --build. Empty = off (every application is tailored).",
+    "folder": "",
+    "families": []
   }
 }

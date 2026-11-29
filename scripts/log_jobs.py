@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from metrics import step  # noqa: E402
 import settings  # noqa: E402
 import statuses  # noqa: E402
+import identity  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOBS = os.path.join(ROOT, "jobs.md")
@@ -131,11 +132,14 @@ def _add(path):
     seen = load_seen()
     n = next_id(md)
     rows, details = [], []
-    seen_keys = {v.get("key") for v in seen.values() if v.get("key")}
+    seen_keys = {}
+    for v in seen.values():
+        if v.get("key"):
+            identity.remember(seen_keys, v["key"], v.get("location"))
     cpath = os.path.join(ROOT, "data", "candidates.json")
     descs = {c["url"]: c.get("description", "") for c in json.load(open(cpath))["candidates"]} if os.path.exists(cpath) else {}
     for j in sorted(data.get("logged", []), key=lambda j: -int(j.get("score") or 0)):
-        if j["url"] in seen or (j.get("key") and j["key"] in seen_keys):
+        if j["url"] in seen or (j.get("key") and identity.is_dup(j["key"], j.get("location"), seen_keys)):
             print(f"  skip (already logged): {j['company']} — {j['title']}")
             continue
         jid = f"{n:03d}"
@@ -533,9 +537,10 @@ FUNNEL_STAGES = ["Applied", "Recruiter screen", "Hiring manager", "Panel / onsit
 FUNNEL_OUTCOMES = ["Active", "Rejected", "Withdrew", "Offer"]
 FUNNEL_SOURCES = ["Company site", "LinkedIn", "Referral", "Recruiter inbound", "Other"]
 FUNNEL_LEVELS = ["Below my level", "Matches my level", "Above my level (stretch)"]
-FUNNEL_ENUMS = {"stage": FUNNEL_STAGES, "outcome": FUNNEL_OUTCOMES, "source": FUNNEL_SOURCES, "level_fit": FUNNEL_LEVELS}
+FUNNEL_OUTREACH = ["Recruiter", "Hiring manager", "Peer / employee", "Mutual connection (intro)"]  # who you wrote to before/after applying
+FUNNEL_ENUMS = {"stage": FUNNEL_STAGES, "outcome": FUNNEL_OUTCOMES, "source": FUNNEL_SOURCES, "level_fit": FUNNEL_LEVELS, "outreach": FUNNEL_OUTREACH}
 FUNNEL_MONEY = ("quote_lo", "quote_hi", "band_lo", "band_hi")  # dollars
-FUNNEL_DATES = ("applied_date", "recruiter_date", "outcome_date")
+FUNNEL_DATES = ("applied_date", "recruiter_date", "outcome_date", "outreach_date")
 
 
 def funnel_clean(fields):
@@ -557,6 +562,16 @@ def funnel_clean(fields):
             if not 20000 <= n <= 2000000:
                 raise ValueError(f"{k}: {v} is outside a plausible salary")
             out[k] = int(n)
+        elif k in ("referred", "easy_apply", "outreach_reply"):  # checkboxes: true/false (a blank clears it back to "not recorded")
+            if v not in (True, False, "true", "false"):
+                raise ValueError(f"{k}: must be true or false")
+            out[k] = v in (True, "true")
+        elif k == "resume_family":
+            import resume_families as rf  # local import: reads config.json
+            ok = [f["id"] for f in rf.families()] + ["tailored"]
+            if v not in ok:
+                raise ValueError(f"resume_family: '{v}' is not one of {', '.join(ok)}")
+            out[k] = v
         elif k in FUNNEL_DATES:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v)):
                 raise ValueError(f"{k}: use YYYY-MM-DD")

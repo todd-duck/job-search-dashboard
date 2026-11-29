@@ -51,7 +51,7 @@ def docx_paragraphs(path):
     out = []
     for p in re.findall(r"<w:p[ >].*?</w:p>", xml, re.S):
         p = re.sub(r"<w:tab\s*/>|<w:br\s*/>", " ", p)
-        t = "".join(re.findall(r"<w:t[^>]*>(.*?)</w:t>", p, re.S))
+        t = "".join(re.findall(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", p, re.S))
         t = re.sub(r"\s+", " ", html.unescape(t)).strip()
         if t:
             out.append(t)

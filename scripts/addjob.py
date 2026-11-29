@@ -18,6 +18,7 @@ from datetime import date
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch_jobs as fj  # noqa: E402
 import log_jobs as lj  # noqa: E402
+import identity  # noqa: E402
 import settings  # noqa: E402
 import run_cycle as rc  # noqa: E402
 
@@ -38,7 +39,8 @@ def read_posting(url):
             slug, jid = m.group(2), m.group(3)
             for j in fj.get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true").get("jobs", []):
                 if jid in j.get("jobUrl", ""):
-                    return {"company": slug.replace("-", " ").title(), "title": j["title"], "location": j.get("location", ""),
+                    locs = [j.get("location", "")] + [a.get("location", "") for a in j.get("secondaryLocations") or []]
+                    return {"company": slug.replace("-", " ").title(), "title": j["title"], "location": " / ".join(filter(None, locs)),
                             "salary": (j.get("compensation") or {}).get("compensationTierSummary") or "",
                             "jd": fj.text(j.get("descriptionPlain") or j.get("descriptionHtml", ""))}
             return None
@@ -95,12 +97,15 @@ def add_by_hand(company, title, jd, url="", location="", salary="", letter=None,
     url = url or f"manual://{lj.company_slug(company)}-{lj._slugify(title)}-{lj.TODAY}"
     stale = []
     for u, v in seen.items():
-        if u == url or v.get("key") == key:
+        if u == url or (v.get("key") == key and identity.same_place(v.get("location"), location)):
             if not v.get("id"):  # filtered out by an earlier run and never given a row: choosing it by hand overrides that
                 stale.append(u)
                 continue
             raise ValueError(f"Already tracked as #{v.get('id')} ({v.get('status')}). Change its status to Apply instead.")
     warnings = []
+    for u, v in seen.items():  # same company and title, but a different place: a separate opening, so say how it differs
+        if v.get("key") == key and v.get("id") and u != url:
+            warnings.append(f"Same title as #{v['id']} ({v.get('status')}) but a different location ({v.get('location') or 'unknown'}): treated as a separate posting.")
     prior = fj.prior_applications(company, cfg)
     if prior:
         warnings.append("You already applied or prepared here: " + "; ".join(prior[:3]) + ".")

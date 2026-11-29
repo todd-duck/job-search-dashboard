@@ -19,6 +19,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import identity  # noqa: E402
 from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -383,20 +386,20 @@ def norm_key(company, title):
 
 
 def load_seen(cfg):
-    urls, keys = set(), set()
+    urls, keys = set(), {}  # keys: company|title -> locations already seen (see identity.py)
     p = os.path.join(DATA, "seen.json")
     if os.path.exists(p):
         for k, v in json.load(open(p)).items():
             (urls if k.startswith("http") else keys).add(k)
             if v.get("key"):
-                keys.add(v["key"])
+                keys.setdefault(v["key"], []).append(v.get("location") or "")
     li = os.path.expanduser(cfg.get("linkedin_tracker", ""))
     if li and os.path.exists(li):
         for r in csv.DictReader(open(li)):
             if r.get("JobURL"):
                 urls.add(r["JobURL"])
             if r.get("Company") and r.get("Role"):
-                keys.add(norm_key(r["Company"], r["Role"]))
+                keys.setdefault(norm_key(r["Company"], r["Role"]), []).append(r.get("Location") or "")
     return urls, keys
 
 
@@ -670,7 +673,7 @@ def prefilter(jobs, cfg, days, rejects=None):
     cutoff = (NOW - timedelta(days=days)).date().isoformat()
     feed_cutoff = (NOW - timedelta(days=t["max_age_days_feeds"])).date().isoformat()
     seen_urls, seen_keys = load_seen(cfg)
-    kept, reasons, batch_keys = [], {}, set()
+    kept, reasons, batch_keys = [], {}, {}
 
     cur = [None]
 
@@ -705,11 +708,11 @@ def prefilter(jobs, cfg, days, rejects=None):
         if j["source"] not in ATS_SOURCES and not hits:
             drop("no strong theme (aggregator)"); continue
         key = norm_key(j["company"], title)
-        if j["url"] in seen_urls or key in seen_keys:
+        if j["url"] in seen_urls or identity.is_dup(key, j["location"], seen_keys):
             drop("already seen"); continue
-        if key in batch_keys:
+        if identity.is_dup(key, j["location"], batch_keys):
             drop("duplicate this run"); continue
-        batch_keys.add(key)
+        identity.remember(batch_keys, key, j["location"])
         j["key"] = key
         j["location_class"] = where
         j["strong_hits"] = hits

@@ -1005,3 +1005,220 @@ class TestStatusesAndStore(unittest.TestCase):
             self.assertEqual(store.rejected(d), [])
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+class TestApplyDetails(unittest.TestCase):
+    """Referral / Easy Apply flags, application dates, tier counts that add up, resume match, and the docx text extractor."""
+
+    def test_docx_extractor_ignores_tab_and_tabs_tags(self):
+        import resume_learn as rl, zipfile
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "r.docx")
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("word/document.xml", '<w:document><w:body><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1"/></w:tabs></w:pPr>'
+                       '<w:r><w:rPr><w:b/></w:rPr><w:t>Examples of solutions</w:t></w:r></w:p></w:body></w:document>')
+        self.assertEqual(rl.docx_paragraphs(path), ["Examples of solutions"])
+
+    def test_funnel_flags_validate_and_clear(self):
+        import log_jobs as lj
+        self.assertEqual(lj.funnel_clean({"referred": "true", "easy_apply": "false"}), {"referred": True, "easy_apply": False})
+        self.assertEqual(lj.funnel_clean({"referred": ""}), {"referred": ""})
+        with self.assertRaises(ValueError):
+            lj.funnel_clean({"referred": "maybe"})
+
+    def test_apply_method_and_channel(self):
+        import journey as jr
+        self.assertEqual(jr.channel({}), "Cold")
+        self.assertEqual(jr.channel({"funnel": {"referred": True}}), "Referred by recruiter")
+        li = "https://www.linkedin.com/jobs/view/1/"
+        self.assertEqual(jr.apply_method({"funnel": {"easy_apply": True}}, li), "LinkedIn Easy Apply")
+        self.assertEqual(jr.apply_method({"funnel": {"easy_apply": False}}, li), "LinkedIn, applied on company site")
+        self.assertTrue(jr.apply_method({}, li).endswith("not recorded)"))
+        self.assertEqual(jr.apply_method({}, "https://jobs.ashbyhq.com/x/1"), "Company site / other")
+
+    def test_applied_on_falls_back_to_status_history(self):
+        import journey as jr
+        v = {"status": "Applied", "history": [["2026-11-01", "Apply"], ["2026-11-03", "Applied"]]}
+        self.assertEqual(jr.applied_on(v), "2026-11-03")
+        self.assertEqual(jr.applied_on({"funnel": {"applied_date": "2026-10-01"}, **v}), "2026-10-01")
+
+    def test_years_requirement_matches_twenty_plus(self):
+        import journey as jr
+        rx = dict(jr.VOCAB)["Years of experience (10+)"]
+        import re
+        for t in ("20+ years of experience", "10 years in pre-sales", "ten years"):
+            self.assertTrue(re.search(rx, t, re.I), t)
+        self.assertFalse(re.search(rx, "3 years", re.I))
+
+    def test_match_score_counts_posting_terms_the_resume_shows(self):
+        import journey as jr, log_jobs as lj
+        from unittest import mock
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        open(os.path.join(d, "7.md"), "w").write("We need Kubernetes, Helm, Prometheus and Terraform experience, plus Python.")
+        v = {"id": "7"}
+        with mock.patch.object(lj, "JD_DIR", d), mock.patch.object(jr, "resume_text", lambda: "kubernetes helm prometheus python"):
+            m = jr.match_of(v)
+        self.assertEqual(m["pct"], 80)
+        self.assertEqual(m["missing"], ["Terraform/OpenTofu"])
+        with mock.patch.object(lj, "JD_DIR", d + "/none"):
+            self.assertIsNone(jr.match_of({"id": "8"}))
+
+    def test_segments_include_unscored_so_counts_add_up(self):
+        import journey as jr
+        rows = [{"id": str(i), "company": "C", "role": "R", "tier": t, "angle": "", "status_group": "Applied", "gaps": "", "funnel": {}}
+                for i, t in enumerate(["A", "B", "", ""])]
+        seen = {f"u{i}": {"id": str(i), "status": "Applied"} for i in range(4)}
+        a = jr.analysis(rows, seen)
+        tiers = next(sg for sg in a["segments"] if sg["title"] == "By tier")
+        self.assertEqual(sum(r["n"] for r in tiers["rows"]), a["n"])
+        self.assertIn("Unscored", [r["name"] for r in tiers["rows"]])
+        self.assertEqual(a["data_quality"]["tier_unscored"], 2)
+
+
+class TestRecordApplication(unittest.TestCase):
+    """The LinkedIn skill's submit hook: finds the row by LinkedIn job id, marks it Applied, fills the funnel."""
+
+    def setUp(self):
+        import log_jobs as lj
+        from unittest import mock
+        self.d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, self.d, True)
+        self.seen = os.path.join(self.d, "seen.json")
+        json.dump({"https://www.linkedin.com/jobs/view/1111111111/": {"id": "050", "company": "Acme Corp", "title": "Senior SE", "status": "Apply", "key": "acmecorp|seniorse"}}, open(self.seen, "w"))
+        for pt in (mock.patch.object(lj, "SEEN", self.seen), mock.patch.object(lj, "JOBS", os.path.join(self.d, "jobs.md")),
+                   mock.patch.object(lj, "ROOT", self.d)):
+            pt.start(); self.addCleanup(pt.stop)
+        def fake_set(changes):
+            seen = lj.load_seen()
+            for v in seen.values():
+                if v.get("id") == changes[0]["id"]:
+                    v["status"] = changes[0]["status"]
+            lj.save_seen(seen)
+            lj.stamp_applied({changes[0]["id"]})
+            return {"message": "ok", "errors": []}
+        pt = mock.patch.object(lj, "set_statuses", fake_set); pt.start(); self.addCleanup(pt.stop)
+
+    def test_matched_row_gets_date_source_easy_apply_and_resume(self):
+        import journey, log_jobs as lj
+        msg = journey.record_application("https://www.linkedin.com/jobs/view/1111111111/?trk=x", "Acme Corp", "Senior SE", "Resume.pdf", True, when="2026-11-18")
+        v = lj.load_seen()["https://www.linkedin.com/jobs/view/1111111111/"]
+        self.assertIn("Recorded application for 050", msg)
+        self.assertEqual(v["status"], "Applied")
+        self.assertTrue(v["funnel"]["easy_apply"])
+        self.assertEqual(v["funnel"]["source"], "LinkedIn")
+        self.assertTrue(v["funnel"]["applied_date"])
+        self.assertEqual(journey.resume_of(v), "Resume.pdf")
+        journey.record_application("https://www.linkedin.com/jobs/view/1111111111/", "Acme Corp", "Senior SE", "other.pdf")  # a repeat doesn't add a second Applied event
+        self.assertEqual(sum(e["type"] == "Applied" for e in lj.load_seen()["https://www.linkedin.com/jobs/view/1111111111/"]["events"]), 1)
+
+    def test_unmatched_application_is_parked_not_lost(self):
+        import journey
+        msg = journey.record_application("https://www.linkedin.com/jobs/view/1234567890/", "Other Co", "SE", "r.pdf")
+        self.assertIn("parked", msg)
+        self.assertEqual(json.load(open(os.path.join(self.d, "data", "unmatched_applications.json")))[0]["company"], "Other Co")
+
+
+class TestInboxSync(unittest.TestCase):
+    """Email proposals are stored, validated and applied only on Accept."""
+
+    def setUp(self):
+        import inbox_sync as ib, log_jobs as lj
+        from unittest import mock
+        self.d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, self.d, True)
+        self.seen = os.path.join(self.d, "seen.json")
+        json.dump({"u1": {"id": "001", "company": "Acme Corp", "title": "SE", "status": "Applied", "funnel": {"applied_date": "2026-11-01", "stage": "Applied"}}}, open(self.seen, "w"))
+        row = {"ID": "001", "Company": "Acme Corp", "Role": "SE", "Status": "Applied"}
+        for pt in (mock.patch.object(lj, "SEEN", self.seen), mock.patch.object(ib, "FILE", os.path.join(self.d, "inbox.json")),
+                   mock.patch.object(ib.lj, "table_rows", lambda md: [row]), mock.patch.object(ib.lj, "read_jobs", lambda: "")):
+            pt.start(); self.addCleanup(pt.stop)
+
+    def test_submit_validates_and_dedupes(self):
+        import inbox_sync as ib
+        msg = ib.submit([{"row": "001", "kind": "rejection", "date": "2026-11-20", "subject": "Update", "snippet": "We went with another candidate", "message_id": "m1"},
+                         {"row": "001", "kind": "rejection", "message_id": "m1"}, {"row": "999", "kind": "offer"}, {"row": "001", "kind": "nonsense"}])
+        self.assertIn("Stored 1", msg)
+        self.assertEqual(len(ib.pending()), 1)
+        self.assertEqual(ib.pending()[0]["label"], "Rejection")
+
+    def test_dismiss_changes_nothing_and_clears_it(self):
+        import inbox_sync as ib, log_jobs as lj
+        ib.submit([{"row": "001", "kind": "offer", "message_id": "m2"}])
+        ib.resolve(ib.pending()[0]["pid"], "dismiss")
+        self.assertEqual(ib.pending(), [])
+        self.assertNotIn("events", lj.load_seen()["u1"])
+
+    def test_accepting_a_reply_adds_an_event(self):
+        import inbox_sync as ib, log_jobs as lj
+        from unittest import mock
+        ib.submit([{"row": "001", "kind": "recruiter_reply", "date": "2026-11-05", "subject": "Hi", "snippet": "Let's talk", "message_id": "m3"}])
+        with mock.patch.object(lj, "set_statuses", lambda c: {"message": "", "errors": []}):
+            ib.resolve(ib.pending()[0]["pid"], "accept")
+        types = [e["type"] for e in lj.load_seen()["u1"]["events"]]
+        self.assertIn("Recruiter intro", types)
+        self.assertEqual(ib.pending(), [])
+
+
+class TestResumeFamiliesAndOutreach(unittest.TestCase):
+    def test_swap_phrase_changes_only_the_specialty(self):
+        import resume_families as rf
+        xml = '<w:t>Senior SE lead specializing in Kubernetes optimization, FinOps and cloud-native platforms, with 20+ years guiding. Rest stays.</w:t>'
+        out = rf.swap_phrase(xml, "AI/ML infrastructure & MLOps")
+        self.assertIn("specializing in AI/ML infrastructure &amp; MLOps, with 20+ years guiding. Rest stays.", out)
+        with self.assertRaises(ValueError):
+            rf.swap_phrase("<w:t>No such sentence</w:t>", "x")
+
+    def test_pick_maps_angle_to_family_with_fallback(self):
+        import resume_families as rf
+        cfg = {"resume_master": "/x/R.docx", "resume_families": {"folder": "/f", "families": [
+            {"id": "a", "angles": ["Cloud/K8s"]}, {"id": "b", "angles": ["AIOps"]}]}}
+        self.assertEqual(rf.pick("AIOps", cfg)["id"], "b")
+        self.assertEqual(rf.pick("Mystery", cfg)["id"], "a")
+        self.assertEqual(rf.file_for({"id": "b"}, cfg=cfg), "/f/R-b.docx")
+
+    def test_outreach_and_family_fields_validate(self):
+        import log_jobs as lj
+        self.assertEqual(lj.funnel_clean({"outreach": "Recruiter", "outreach_date": "2026-11-20", "outreach_reply": "true"}),
+                         {"outreach": "Recruiter", "outreach_date": "2026-11-20", "outreach_reply": True})
+        with self.assertRaises(ValueError):
+            lj.funnel_clean({"outreach": "My cat"})
+        with self.assertRaises(ValueError):
+            lj.funnel_clean({"resume_family": "not-a-family"})
+        self.assertEqual(lj.funnel_clean({"resume_family": "tailored"}), {"resume_family": "tailored"})
+
+    def test_channel_has_cold_plus_outreach(self):
+        import journey as jr
+        self.assertEqual(jr.channel({"funnel": {"outreach": "Hiring manager"}}), "Cold + outreach")
+        self.assertEqual(jr.channel({"funnel": {"outreach": "Hiring manager", "referred": True}}), "Referred by recruiter")
+
+
+class TestPostingIdentity(unittest.TestCase):
+    """Same company and title at a different location/pay is a separate posting; a true repost is still a duplicate."""
+
+    OLD = "US-IL-Remote / Dallas, TX / US-CO-Denver"
+    NEW = "US-NY-New York / US-NJ Metro-Remote / US-GA-Remote / US-VA Metro-Remote"
+
+    def test_different_places_are_not_duplicates(self):
+        import identity as idn
+        known = {"co|se": [self.OLD]}
+        self.assertFalse(idn.is_dup("co|se", self.NEW, known))
+        self.assertTrue(idn.is_dup("co|se", "Dallas, TX", known))          # a repost sharing a place
+        self.assertTrue(idn.is_dup("co|se", "", known))                    # unknown place: stay conservative
+        self.assertTrue(idn.is_dup("co|se", self.NEW, {"co|se"}))        # a bare key set (tracker rows) still blocks
+        self.assertFalse(idn.is_dup("other|key", self.NEW, known))
+
+    def test_state_names_and_codes_match(self):
+        import identity as idn
+        self.assertTrue(idn.same_place("US-GA-Remote", "Remote - Georgia"))
+        self.assertFalse(idn.same_place("Portland, OR", "Remote - Georgia"))
+
+    def test_prefilter_keeps_the_variant_but_drops_the_repost(self):
+        import fetch_jobs as f
+        cfg = fixture_config()
+        mk = lambda url, loc: dict(company="Example Co", title="Senior Solutions Engineer", location=loc, description="Kubernetes observability platform. Remote.",
+                                   url=url, source="ashby:snowflake", posted_at=None, salary=None, remote=True)
+        old_load = f.load_seen
+        f.load_seen = lambda c: (set(), {f.norm_key("Example Co", "Senior Solutions Engineer"): [self.OLD]})
+        try:
+            kept, _, _ = f.prefilter([mk("https://x/new", self.NEW), mk("https://x/repost", "Dallas, TX")], cfg, 3650, [])
+        finally:
+            f.load_seen = old_load
+        self.assertEqual([j["url"] for j in kept], ["https://x/new"])

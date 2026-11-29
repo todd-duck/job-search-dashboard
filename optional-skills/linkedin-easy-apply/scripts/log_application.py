@@ -7,7 +7,7 @@
   log_application.py --today      # prints count of Submitted rows dated today
   log_application.py --seen URL   # exit 0 if this job ID is already in the tracker
 """
-import argparse, csv, datetime, os, re, sys
+import argparse, csv, datetime, json, os, re, subprocess, sys
 
 CSV = os.path.join(os.path.dirname(__file__), "..", "data", "tracking.csv")
 FIELDS = ["Date", "Company", "Role", "Location", "Score", "Tier", "JobURL", "Resume", "Status", "Notes"]
@@ -46,3 +46,24 @@ with open(CSV, "a", newline="") as f:
         w.writerow(FIELDS)
     w.writerow([today, a.company, a.role, a.location, a.score, a.tier, a.url, a.resume, a.status, a.notes])
 print("logged")
+
+# Fill the job-search funnel at the moment of applying (date, Easy Apply, resume sent). Best effort: never blocks logging.
+def tracker_dir():
+    """The job-search project folder: JOB_SEARCH_DIR, else profile.job_search_dir in this skill's config.json. Blank = skip."""
+    p = os.environ.get("JOB_SEARCH_DIR", "")
+    if not p:
+        try:
+            p = json.load(open(os.path.join(os.path.dirname(__file__), "..", "config.json")))["profile"].get("job_search_dir", "")
+        except (OSError, ValueError, KeyError):
+            p = ""
+    return os.path.expanduser(p)
+
+
+TRACKER = tracker_dir()
+if a.status == "Submitted" and TRACKER and os.path.exists(os.path.join(TRACKER, "scripts", "journey.py")):
+    try:
+        r = subprocess.run([sys.executable, os.path.join(TRACKER, "scripts", "journey.py"), "--record-application", a.url,
+                            "--company", a.company, "--role", a.role, "--resume", a.resume], capture_output=True, text=True, timeout=60, cwd=TRACKER)
+        print((r.stdout or r.stderr).strip()[:300])
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"(funnel not updated: {e})")

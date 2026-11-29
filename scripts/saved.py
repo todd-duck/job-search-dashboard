@@ -19,7 +19,8 @@ import urllib.request
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fetch_jobs as fj  # noqa: E402
+import fetch_jobs as fj
+import identity  # noqa: E402
 import log_jobs as lj  # noqa: E402
 import run_cycle as rc  # noqa: E402
 import settings  # noqa: E402
@@ -41,7 +42,10 @@ def import_list(rows, log=print):
     """rows: [{'id', 'mode' (R/H/O, optional)}] or with 'title'/'company'/'location'. Adds those not already tracked as Saved rows
     (reading each new posting's title, company and location from its public page). Returns the number added."""
     seen = lj.load_seen()
-    keys = {v.get("key") for v in seen.values() if v.get("key")}
+    keys = {}
+    for v in seen.values():
+        if v.get("key"):
+            identity.remember(keys, v["key"], v.get("location"))
     logged = []
     for r in rows:
         url = view_url(r["id"])
@@ -58,9 +62,9 @@ def import_list(rows, log=print):
         if mode and mode.lower() not in r.get("location", "").lower():
             r["location"] = f"{r.get('location', '')} ({mode})".strip()
         key = fj.norm_key(r["company"], r["title"])
-        if key in keys:
+        if identity.is_dup(key, r.get("location"), keys):
             continue
-        keys.add(key)
+        identity.remember(keys, key, r.get("location"))
         logged.append({"key": key, "url": url, "company": r["company"], "title": r["title"], "location": r.get("location", ""),
                        "angle": "", "score": None, "tier": "", "salary": "", "posted_at": "", "source": SAVED_SOURCE,
                        "source_label": SAVED_SOURCE, "status": "Saved",

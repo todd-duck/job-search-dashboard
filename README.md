@@ -17,6 +17,9 @@ Made by ToddC ([@todd-duck](https://github.com/todd-duck)).
 | **Interview journey** | Log recruiter calls, hiring manager rounds, demos and panels, with debriefs. Record rejections with the real cause. **Why not?** shows where applications die and what to fix. |
 | **Add job** | Found a posting yourself? **Add job** takes a link (it reads Ashby, Greenhouse, Lever and most pages with standard job data) or a pasted description, scores it with your rules, adds it as Apply and prepares a tailored, keyword-matched resume. |
 | **Learns from you** | Pass reasons turn into suggested rules you accept or deny. **Learn from my edits** compares each tailored resume with the copy you finally used and proposes reusable rules (needs the same edit on 2+ resumes) and fact corrections. Nothing changes without your approval. |
+| **Funnel capture** | Mark each application *referred by a recruiter* (unchecked = cold), *LinkedIn Easy Apply* or company site, and who you wrote to before applying (outreach). The LinkedIn skill logs these itself when it submits. **Why not?** compares cold, cold with outreach and referred. |
+| **Resume families** | Optional. Keep a few role-family resumes instead of rewriting one per posting, so you can compare which version converts (`resume_families` in `config.json`). |
+| **Email replies** | Optional `inbox-sync` skill reads your mailbox through an email connector (read-only) and proposes rejections, replies and interview invites. You press Accept on each in the dashboard. |
 | **Optional skills** | Warm-intro finder (who do you know at the company), and a LinkedIn Easy Apply helper that always stops for your approval. |
 
 ## Before you start
@@ -95,6 +98,8 @@ A normal day:
 6. **Learn.** Open **Why not?** to see where applications stop, which requirements postings keep asking for that your resume lacks, and optionally one AI-written diagnosis.
 
 Statuses: `New`, `Apply`, `Applied`, `Interviewing`, `Saved`, `Pass`, `Rejected`, `Closed`, and `Covered` (a company that takes one application for all its roles).
+
+Two optional habits that make the stats trustworthy: record **outreach** on a cold A-tier row before you apply (the dashboard flags it *Reach out first*), and run `/inbox-sync` now and then so replies land in the tracker without manual entry.
 
 ### Everyday commands
 

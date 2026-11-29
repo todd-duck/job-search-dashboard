@@ -382,5 +382,10 @@
     "discover_every_days": 3,
     "discover_max_results": 30,
     "resume_master": ""
+  },
+  "resume_families": {
+    "_note": "Optional. Role-family resumes: instead of rewriting a resume per posting, keep a few versions (for example one per specialty) so you can compare which converts. Each is your master resume with ONE phrase swapped in the first summary sentence (the words after 'specializing in'). 'angles' maps a job's Angle label to a family. Build them with scripts/resume_families.py --build. Empty = off (every application is tailored).",
+    "folder": "",
+    "families": []
   }
 }

@@ -289,7 +289,8 @@ def row_info(v, group):
     """What the dashboard needs per row."""
     rej = v.get("rejection")
     return {"events": events_of(v), "events_synth": "events" not in v, "rejection": {**rej, "never_contacted": nc_of(rej)} if rej else None,
-            "resume": resume_of(v), "silent": silent_days(v, group)}
+            "resume": resume_of(v), "silent": silent_days(v, group), "match": match_of(v), "applied_on": applied_on(v),
+            "method": apply_method(v, ""), "channel": channel(v)}
 
 
 # ---------------------------------------------------------------- Phase 2: why aren't we getting through?
@@ -311,7 +312,7 @@ VOCAB = [
     ("MEDDPICC / sales methodology", r"\b(meddpicc|meddicc|challenger|sandler)\b"),
     ("RFP / RFI responses", r"\b(rfps?|rfis?)\b"),
     ("Hands-on production ownership", r"\b(hands-on|production environments?|operate|operating)\b"),
-    ("Years of experience (10+)", r"\b(10\+|12\+|15\+|ten|twelve) years\b"),
+    ("Years of experience (10+)", r"\b(?:1[0-9]|2[0-9]|3[0-9]|ten|twelve|fifteen|twenty)\+?\s*(?:or more\s+)?years\b"),
     ("Industry vertical depth", r"\b(financial services|healthcare|public sector|federal|telecom|retail)\b"),
 ]
 _resume_cache = {}
@@ -328,6 +329,111 @@ def resume_text():
         return _resume_cache["t"]
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return ""
+
+
+# Resume match: how much of what a posting asks for (from the vocabulary below) the resume shows. Our own keyword proxy, not what the
+# company or an ATS computed: it lets "stronger match" rejections be tested against something measurable.
+MATCH_TERMS = [("Kubernetes", r"kubernetes|k8s"), ("Helm", r"\bhelm\b"), ("Prometheus", r"prometheus"), ("Grafana", r"grafana"),
+               ("OpenTelemetry", r"opentelemetry|otel"), ("Datadog", r"datadog"), ("Terraform/OpenTofu", r"terraform|opentofu"), ("Ansible", r"ansible"),
+               ("AWS/EKS", r"\baws\b|\beks\b"), ("Azure/AKS", r"azure|\baks\b"), ("GCP/GKE", r"\bgcp\b|google cloud|\bgke\b"), ("OpenShift", r"openshift"),
+               ("Containers/Docker", r"docker|container"), ("GitOps/Argo", r"gitops|argo ?cd|\bflux\b"), ("CI/CD", r"ci/cd|ci-cd|pipelines?"),
+               ("FinOps/cost", r"finops|cost optimi[sz]ation|cloud cost"), ("Observability", r"observability|monitoring"),
+               ("AIOps/incident mgmt", r"aiops|ai sre|incident (?:response|management)"), ("MLOps/inference", r"mlops|llmops|model serving|inference"),
+               ("GPU", r"\bgpus?\b"), ("LLM/GenAI", r"\bllms?\b|generative ai|genai"), ("Python", r"\bpython\b"), ("Go", r"\bgo(?:lang)?\b"), ("SQL", r"\bsql\b"),
+               ("Linux", r"linux"), ("Service mesh", r"service mesh|istio|envoy"), ("Kafka", r"\bkafka\b"), ("VMware", r"vmware|vsphere|tanzu"),
+               ("Virtualization", r"virtuali[sz]ation|kubevirt"), ("Security/compliance", r"security|compliance"), ("APIs", r"\bapis?\b"),
+               ("PoC/validation", r"proof of concept|\bpoc\b|technical validation"), ("RFP/RFI", r"\brfps?\b|\brfis?\b"), ("MEDDPICC", r"meddpicc|meddicc"),
+               ("Demos", r"demos?\b"), ("SaaS", r"saas"), ("Cloud migration", r"cloud migration|modernization"), ("DR/backup", r"disaster recovery|backup"),
+               ("Edge/IoT", r"edge computing|\biot\b"), ("Executive presence", r"c-?level|executive"), ("Partners/channel", r"partners?|channel|\bgsi\b"),
+               ("Post-sales/adoption", r"customer success|post-sales|adoption"), ("On-call/SRE", r"on-call|\bsre\b|site reliability"),
+               ("Data platforms", r"data platform|spark|snowflake|databricks"), ("CNCF", r"\bcncf\b")]
+_match_cache = {}
+
+
+def _docx_text(path):
+    """Plain lowercase text of a .docx (paragraph-aware, so <w:tabs> is not mistaken for text)."""
+    try:
+        x = zipfile.ZipFile(path).read("word/document.xml").decode("utf8", "ignore")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return ""
+    paras = [" ".join(re.findall(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", p, re.S)) for p in re.findall(r"<w:p[ >].*?</w:p>", x, re.S)]
+    return "\n".join(paras).lower()
+
+
+def _resume_for(v):
+    """(text, label) of the resume this application used (its prepared copy), else the master."""
+    folder = v.get("prepared")
+    if folder and os.path.isdir(folder):
+        docs = sorted((f for f in os.listdir(folder) if re.search(r"resume.*\.docx$", f, re.I) and not re.search(r"cover", f, re.I)),
+                      key=lambda f: -os.path.getmtime(os.path.join(folder, f)))
+        if docs:
+            return _docx_text(os.path.join(folder, docs[0])), "tailored"
+    return resume_text(), "master"
+
+
+def match_of(v):
+    """{"pct", "missing", "resume"} for one tracked row, or None when the posting text isn't saved. Cached by file times."""
+    jid = v.get("id")
+    jp = os.path.join(lj.JD_DIR, f"{jid}.md")
+    try:
+        jm = os.path.getmtime(jp)
+    except OSError:
+        return None
+    folder = v.get("prepared") or ""
+    try:
+        rm = max([os.path.getmtime(os.path.join(folder, f)) for f in os.listdir(folder)]) if folder and os.path.isdir(folder) else 0
+    except OSError:
+        rm = 0
+    try:
+        mm = os.path.getmtime(os.path.expanduser(json.load(open(os.path.join(lj.ROOT, "config.json")))["automation"]["resume_master"]))
+    except (OSError, KeyError, ValueError):
+        mm = 0
+    key = (jid, jm, rm, mm)  # a new master resume re-scores every row
+    if _match_cache.get(jid, (None,))[0] == key:
+        return _match_cache[jid][1]
+    jd = jd_text(jid)
+    res_text, label = _resume_for(v)
+    need = [(n, rx) for n, rx in MATCH_TERMS if re.search(rx, jd)]
+    out = None
+    if res_text and len(need) >= 3:
+        miss = [n for n, rx in need if not re.search(rx, res_text)]
+        master = resume_text()  # fit before tailoring: tailored copies are written to the posting, so they score high by design
+        mmiss = [n for n, rx in need if not re.search(rx, master)] if master else miss
+        out = {"pct": round(100 * (len(need) - len(mmiss)) / len(need)), "missing": mmiss[:8], "sent_pct": round(100 * (len(need) - len(miss)) / len(need)),
+               "resume": label, "sent_missing": miss[:8]}
+    _match_cache[jid] = (key, out)
+    return out
+
+
+def applied_on(v):
+    """Date the application went out: the saved date, else the first Applied event, else the first time the status became Applied."""
+    f = v.get("funnel") or {}
+    if f.get("applied_date"):
+        return f["applied_date"]
+    ev = next((e["date"] for e in events_of(v) if e["type"] == "Applied" and e.get("date")), "")
+    if ev:
+        return ev
+    for d, st in v.get("history") or []:
+        if lj.statuses.group(st) == "Applied" and DATE_RE.fullmatch(str(d)):
+            return d
+    return ""
+
+
+def apply_method(v, url=""):
+    """How the application was submitted, from the Easy Apply checkbox and where the posting was found."""
+    f = v.get("funnel") or {}
+    found_li = "linkedin" in (url or "").lower() or "linkedin" in str(v.get("source_label", "")).lower()
+    if f.get("easy_apply") is True:
+        return "LinkedIn Easy Apply"
+    if found_li:
+        return "LinkedIn, applied on company site" if f.get("easy_apply") is False else "LinkedIn (method not recorded)"
+    return "Company site / other"
+
+
+def channel(v):
+    """Referred by a recruiter, cold with outreach to a person at the company, or plain cold."""
+    f = v.get("funnel") or {}
+    return "Referred by recruiter" if f.get("referred") else "Cold + outreach" if f.get("outreach") else "Cold"
 
 
 def jd_text(jid):
@@ -361,8 +467,14 @@ def facts(rows, seen):
         sd = silent_days(v, grp)
         outcome = ("Offer" if offer else "Rejected" if rej and rej["cause"] != "No response (silence)" else "Silent" if (rej or sd) and fi <= 0
                    else "In process" if grp == "Interviewing" or fi > 0 else "Waiting")
-        out.append({"id": r["id"], "company": r["company"], "role": r["role"], "tier": r.get("tier", ""), "angle": r.get("angle", ""),
-                    "level": (v.get("funnel") or {}).get("level_fit", ""), "source": (r.get("funnel") or {}).get("source", ""),
+        mt = match_of(v)
+        ap = applied_on(v)
+        out.append({"id": r["id"], "company": r["company"], "role": r["role"], "tier": r.get("tier") or "Unscored", "angle": r.get("angle") or "Not recorded",
+                    "level": (v.get("funnel") or {}).get("level_fit") or "Not recorded", "source": (r.get("funnel") or {}).get("source") or "Not recorded",
+                    "method": apply_method(v, r.get("url", "")), "channel": channel(v),
+                    "family": (v.get("funnel") or {}).get("resume_family") or "Not recorded",
+                    "match": mt["pct"] if mt else None, "match_band": ("No posting text saved" if not mt else "85%+" if mt["pct"] >= 85 else "70-84%" if mt["pct"] >= 70 else "Under 70%"),
+                    "applied_on": ap, "age_days": (date.today() - date.fromisoformat(ap)).days if DATE_RE.fullmatch(ap or "") else None,
                     "resume": resume_of(v) or "Not recorded", "reached": max(fi, 0), "outcome": outcome, "cause": (rej or {}).get("cause", ""),
                     "stated": (rej or {}).get("stated", ""), "detail": (rej or {}).get("detail", ""), "fix": (rej or {}).get("fix", ""),
                     "gaps": r.get("gaps", ""), "silent_days": sd, "events": len(ev),
@@ -387,12 +499,17 @@ def analysis(rows, seen):
         for f in fs:
             if f[key]:
                 groups.setdefault(f[key], []).append(f)
+        if key == "resume":  # each tailored copy is used once, which says nothing: pool them
+            one = [k for k, v in groups.items() if len(v) == 1 and k != "Not recorded"]
+            if len(one) > 3:
+                groups["Tailored per role (each used once)"] = [x for k in one for x in groups.pop(k)]
         rows_ = [{"name": k, "n": len(v), "screen": sum(x["reached"] >= 1 for x in v), "hm": sum(x["reached"] >= 2 for x in v), "small": len(v) < MIN_SAMPLE}
                  for k, v in sorted(groups.items(), key=lambda kv: -len(kv[1]))]
         return {"title": label, "rows": rows_} if len(rows_) > 1 else None
 
     segments = [s for s in (seg("tier", "By tier"), seg("angle", "By angle"), seg("level", "By level fit"), seg("source", "By source"),
-                            seg("resume", "By resume version")) if s]
+                            seg("method", "By how you applied"), seg("channel", "Cold vs referred"), seg("match_band", "By master-resume match to the posting (keyword proxy)"),
+                            seg("family", "By resume family"), seg("resume", "By resume version")) if s]
     causes = {}
     for f in fs:
         if f["cause"]:
@@ -418,6 +535,13 @@ def analysis(rows, seen):
            "rejections": [{k: f[k] for k in ("id", "company", "role", "cause", "stated", "detail", "fix")} | {"step": BUCKETS[f["reached"]]}
                           for f in fs if f["outcome"] == "Rejected"]}
     rj = [f for f in fs if f["has_rejection"]]
+    out["data_quality"] = {
+        "applications": n, "with_application_date": sum(bool(f["applied_on"]) for f in fs),
+        "apply_method_recorded": sum(not f["method"].endswith("not recorded)") for f in fs), "marked_referred": sum(f["channel"] == "Referred by recruiter" for f in fs),
+        "with_outreach": sum(f["channel"] == "Cold + outreach" for f in fs), "with_resume_family": sum(f["family"] != "Not recorded" for f in fs),
+        "with_resume_match": sum(f["match"] is not None for f in fs), "tier_unscored": sum(f["tier"] == "Unscored" for f in fs),
+        "assumption": "Every application is treated as cold unless marked 'Referred by recruiter' or an outreach is recorded. Resume match is a keyword proxy computed locally, not a company or ATS score.",
+        "waiting_over_30_days": sum(f["outcome"] == "Waiting" and (f["age_days"] or 0) >= GHOST_DAYS for f in fs)}
     out["no_contact"] = {"rejected": len(rj), "never_contacted": sum(f["never_contacted"] for f in rj),
                          "ghosted": sum(f["ghosted"] for f in rj),
                          "rejected_no_contact": sum(f["never_contacted"] and not f["ghosted"] for f in rj)}
@@ -555,22 +679,99 @@ def migrate():
     return f"Seeded events for {n} applications."
 
 
+def backfill_apply_details(dry_run=False):
+    """Fill what can be known from existing records: the application date (from the status history) and Easy Apply (from the source label)."""
+    seen = lj.load_seen()
+    dates = easy = 0
+    for v in seen.values():
+        if not v.get("id"):
+            continue
+        f = v.get("funnel") or {}
+        if lj.statuses.group(v.get("status", "")) in ("Applied", "Interviewing", "Rejected") or v.get("rejection"):
+            d = applied_on(v)
+            if d and not f.get("applied_date"):
+                v.setdefault("funnel", {})["applied_date"] = d
+                dates += 1
+        if "easy_apply" not in f and "easy apply" in str(v.get("source_label", "")).lower():
+            v.setdefault("funnel", {})["easy_apply"] = True
+            easy += 1
+    if not dry_run and (dates or easy):
+        lj.save_seen(seen)
+    return f"{'Would fill' if dry_run else 'Filled'} {dates} application dates and {easy} Easy Apply flags."
+
+
+def record_application(url, company="", role="", resume="", easy_apply=True, referred=None, when=None):
+    """Called by the LinkedIn Easy Apply skill after each submit, so the funnel is filled in at the moment of applying.
+    Finds the tracker row by LinkedIn job id (or company+role), marks it Applied, and records date, source, Easy Apply and the resume sent.
+    No matching row: the application is parked in data/unmatched_applications.json so nothing is lost."""
+    today = (when or date.today().isoformat())
+    seen = lj.load_seen()
+    m = re.search(r"/jobs/view/(\d{8,})|currentJobId=(\d{8,})", url or "")
+    li_id = (m.group(1) or m.group(2)) if m else ""
+    v = next((x for k, x in seen.items() if li_id and x.get("id") and li_id in k), None)
+    if v is None and company and role:
+        import fetch_jobs as fj  # local import: heavy, and only needed for the company+role fallback
+        key = fj.norm_key(company, role)
+        v = next((x for x in seen.values() if x.get("id") and x.get("key") == key), None)
+    if v is None:
+        p = os.path.join(lj.ROOT, "data", "unmatched_applications.json")
+        try:
+            rows = json.load(open(p))
+        except (OSError, ValueError):
+            rows = []
+        rows.append({"date": today, "url": url, "company": company, "role": role, "resume": resume, "easy_apply": easy_apply})
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        lj.atomic_write(p, json.dumps(rows, indent=1))
+        return f"No tracker row matches {company} - {role}; parked in data/unmatched_applications.json."
+    jid, msgs = v["id"], []
+    row = next((r for r in lj.table_rows(lj.read_jobs()) if r["ID"] == jid), None)
+    if lj.statuses.group((row or {}).get("Status") or v.get("status", "")) not in ("Applied", "Interviewing", "Rejected"):
+        r = lj.set_statuses([{"id": jid, "status": "Applied"}])
+        msgs += r["errors"] or ["marked Applied"]
+        seen = lj.load_seen()  # set_statuses saved its own copy
+    fields = {"source": "LinkedIn", "easy_apply": bool(easy_apply)}
+    if referred is not None:
+        fields["referred"] = bool(referred)
+    if not (next((x for x in seen.values() if x.get("id") == jid), {}).get("funnel") or {}).get("applied_date"):
+        fields["applied_date"] = today
+    lj.set_funnel(jid, fields)
+    v = next(x for x in lj.load_seen().values() if x.get("id") == jid)
+    ev = events_of(v)
+    idx = next((i for i, e in enumerate(ev) if e["type"] == "Applied"), None)
+    if resume and not (idx is not None and ev[idx].get("resume")):
+        if idx is None:
+            add_event(jid, {"type": "Applied", "date": today, "resume": resume})
+        else:
+            add_event(jid, {"resume": resume}, index=idx)  # the funnel already seeded an Applied event: attach the resume to it
+    return f"Recorded application for {jid} ({v.get('company')}): " + "; ".join(msgs + [f"Easy Apply={bool(easy_apply)}", f"resume={resume or 'not given'}"])
+
+
 def main():
     ap = argparse.ArgumentParser()
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--migrate", action="store_true")
     g.add_argument("--analysis", action="store_true")
     g.add_argument("--backfill", action="store_true", help="build rejection records for rows already marked Rejected")
+    g.add_argument("--backfill-apply", action="store_true", help="fill application dates and Easy Apply flags from existing records")
     g.add_argument("--ghost", action="store_true", help=f"close Applied rows with no reply in {GHOST_DAYS} days as Rejected: Ghosted")
+    g.add_argument("--record-application", metavar="URL", help="record a submitted application (used by the LinkedIn Easy Apply skill)")
     ap.add_argument("--dry-run", action="store_true", help="with --ghost: only list what would close")
+    ap.add_argument("--company", default="")
+    ap.add_argument("--role", default="")
+    ap.add_argument("--resume", default="")
+    ap.add_argument("--not-easy-apply", action="store_true", help="with --record-application: the form was on the company site")
+    ap.add_argument("--referred", action="store_true", help="with --record-application: a recruiter referred you")
     a = ap.parse_args()
+    if a.record_application:
+        print(record_application(a.record_application, a.company, a.role, a.resume, not a.not_easy_apply, True if a.referred else None))
+        return
     if a.ghost:
         rows = auto_ghost(dry_run=a.dry_run)
         print(("Would close" if a.dry_run else "Closed") + f" {len(rows)} as Ghosted" + "".join(f"\n  #{i} {c} - {t} ({d}d)" for i, c, t, d in rows))
+    elif a.backfill_apply:
+        print(backfill_apply_details(dry_run=a.dry_run))
     elif a.migrate:
         print(migrate())
-    elif a.backfill:
-        print(backfill_rejections())
     elif a.backfill:
         print(backfill_rejections())
     else:

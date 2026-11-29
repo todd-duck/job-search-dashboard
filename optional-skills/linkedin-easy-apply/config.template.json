@@ -16,7 +16,8 @@
     "ignore_folders": [],
     "education": "B.S., Computer Science, Example University",
     "current_title": "Senior Solutions Engineer",
-    "current_company": "Example Corp"
+    "current_company": "Example Corp",
+    "job_search_dir": "~/job-search"
   },
   "job_search": {
     "keywords": ["solutions engineer", "sales engineer", "solutions architect"],
